@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget
 )
 
-APP_VERSION = "0.23-single-file"
+APP_VERSION = "0.24-single-file"
 
 class Settings:
     def __init__(self, file, output, client, backend,
@@ -45,7 +45,9 @@ class Settings:
         self.backup_folder = str(backup_folder or (Path.cwd() / "backup"))
         self.ui_style = ui_style if ui_style in ("Dark Mode", "White Mode") else "Dark Mode"
         self.color_mode = color_mode if color_mode in (
-            "Minimal", "Material", "Nord", "Dracula", "Solarized", "Ocean", "Forest"
+            "Minimal", "Material", "Nord", "Dracula", "Solarized", "Ocean", "Forest",
+            "Tokyo Night", "Catppuccin", "Gruvbox", "Everforest", "Monokai", "One Dark",
+            "GitHub", "Rosé Pine", "Synthwave", "Cyberpunk", "Slate", "Mint", "Amber", "Crimson"
         ) else "Minimal"
         self.ensure()
 
@@ -1071,12 +1073,17 @@ class MainWindow(QMainWindow):
 
         self.color_mode_combo = QComboBox()
         self.color_mode_combo.addItems([
-            "Minimal", "Material", "Nord", "Dracula", "Solarized", "Ocean", "Forest"
+            "Minimal", "Material", "Nord", "Dracula", "Solarized", "Ocean", "Forest",
+            "Tokyo Night", "Catppuccin", "Gruvbox", "Everforest", "Monokai", "One Dark",
+            "GitHub", "Rosé Pine", "Synthwave", "Cyberpunk", "Slate", "Mint", "Amber", "Crimson"
         ])
         self.color_mode_combo.setCurrentText(self.settings.color_mode)
         self.color_mode_combo.currentTextChanged.connect(self.preview_visual_style)
         visual_form.addRow("Color mode", self.color_mode_combo)
         visual_layout.addLayout(visual_form)
+        self.version_indicator = QLabel(f"Application version: {APP_VERSION}")
+        self.version_indicator.setObjectName("versionIndicator")
+        visual_layout.addWidget(self.version_indicator)
         v.addWidget(visual_block)
 
         actions = QHBoxLayout()
@@ -1103,13 +1110,17 @@ class MainWindow(QMainWindow):
 
         dark = self.settings.ui_style == "Dark Mode"
         accents = {
-            "Minimal":   ("#8b9bb4", "#65758b"),
-            "Material":  ("#6750a4", "#4f378b"),
-            "Nord":      ("#88c0d0", "#5e81ac"),
-            "Dracula":   ("#bd93f9", "#ff79c6"),
-            "Solarized": ("#268bd2", "#2aa198"),
-            "Ocean":     ("#2196a6", "#167d91"),
-            "Forest":    ("#4f9b70", "#347b55"),
+            "Minimal": ("#8b9bb4", "#65758b"), "Material": ("#6750a4", "#4f378b"),
+            "Nord": ("#88c0d0", "#5e81ac"), "Dracula": ("#bd93f9", "#ff79c6"),
+            "Solarized": ("#268bd2", "#2aa198"), "Ocean": ("#2196a6", "#167d91"),
+            "Forest": ("#4f9b70", "#347b55"), "Tokyo Night": ("#7aa2f7", "#bb9af7"),
+            "Catppuccin": ("#cba6f7", "#89b4fa"), "Gruvbox": ("#d79921", "#b57614"),
+            "Everforest": ("#a7c080", "#83c092"), "Monokai": ("#a6e22e", "#66d9ef"),
+            "One Dark": ("#61afef", "#c678dd"), "GitHub": ("#0969da", "#0550ae"),
+            "Rosé Pine": ("#c4a7e7", "#ebbcba"), "Synthwave": ("#ff7edb", "#36f9f6"),
+            "Cyberpunk": ("#fcee0a", "#00f0ff"), "Slate": ("#94a3b8", "#64748b"),
+            "Mint": ("#34d399", "#059669"), "Amber": ("#f59e0b", "#d97706"),
+            "Crimson": ("#f87171", "#dc2626"),
         }
         accent, accent_hover = accents.get(self.settings.color_mode, accents["Minimal"])
         if dark:
@@ -1249,6 +1260,10 @@ class MainWindow(QMainWindow):
         }}
         """
         app.setStyleSheet(qss)
+        if hasattr(self, "backend_list"):
+            self.update_backend_row_highlight()
+        if hasattr(self, "client_list"):
+            self.update_client_row_highlight()
 
     def pick_folder(self, edit):
         d = QFileDialog.getExistingDirectory(self, "Select folder", edit.text())
@@ -1422,6 +1437,7 @@ class MainWindow(QMainWindow):
         v.addLayout(bar)
         self.backend_list = QListWidget()
         self.backend_list.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
+        self.backend_list.currentItemChanged.connect(self.update_backend_row_highlight)
         v.addWidget(self.backend_list, 1)
         return p
 
@@ -1441,13 +1457,36 @@ class MainWindow(QMainWindow):
             layout.addWidget(check)
             info = QLabel(f"{d.get('number')} || {d.get('name')} || {d.get('description')} || {d.get('backend_ip')}")
             info.setMinimumWidth(180)
+            info.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            row.mousePressEvent = lambda event, target=item: self.backend_list.setCurrentItem(target)
             layout.addWidget(info, 1)
             for label, callback in (("View Info", self.view_backend), ("Open Base Folder", self.open_backend_folder), ("Work", self.work_selected)):
                 button = QPushButton(label)
                 button.clicked.connect(lambda checked=False, data=d, action=callback: action(data))
                 layout.addWidget(button)
             self.backend_list.setItemWidget(item, row)
+        self.update_backend_row_highlight()
         self.refresh_backend_combos()
+
+    def update_backend_row_highlight(self, *_):
+        if not hasattr(self, "backend_list"):
+            return
+        accent = {
+            "Minimal": "#8b9bb4", "Material": "#6750a4", "Nord": "#88c0d0", "Dracula": "#bd93f9",
+            "Solarized": "#268bd2", "Ocean": "#2196a6", "Forest": "#4f9b70", "Tokyo Night": "#7aa2f7",
+            "Catppuccin": "#cba6f7", "Gruvbox": "#d79921", "Everforest": "#a7c080", "Monokai": "#a6e22e",
+            "One Dark": "#61afef", "GitHub": "#0969da", "Rosé Pine": "#c4a7e7", "Synthwave": "#ff7edb",
+            "Cyberpunk": "#fcee0a", "Slate": "#94a3b8", "Mint": "#34d399", "Amber": "#f59e0b", "Crimson": "#f87171",
+        }.get(self.settings.color_mode, "#8b9bb4")
+        for index in range(self.backend_list.count()):
+            item = self.backend_list.item(index)
+            selected = item is self.backend_list.currentItem()
+            row = self.backend_list.itemWidget(item)
+            color = QColor(accent)
+            color.setAlpha(55)
+            item.setBackground(color if selected else QColor("transparent"))
+            if row:
+                row.setStyleSheet(f"background-color: rgba({color.red()},{color.green()},{color.blue()},55); border-radius: 6px;" if selected else "background: transparent;")
 
     def refresh_backend_combos(self):
         if not hasattr(self, "work_backend"): return
@@ -1775,6 +1814,7 @@ class MainWindow(QMainWindow):
         v.addLayout(form)
 
         row = QHBoxLayout()
+        self.connection_required_buttons = []
         for label, fn in [("Connect", self.connect_ssh), ("Disconnect", self.disconnect_ssh),
                           ("LoadClient", self.refresh_peers), ("Load config files", self.load_remote_files),
                           ("Generate server config", self.generate_remote_server_config),
@@ -1785,6 +1825,9 @@ class MainWindow(QMainWindow):
             b = QPushButton(label)
             b.setStyleSheet("QPushButton { padding-left: 5px; padding-right: 5px; }")
             b.clicked.connect(fn); row.addWidget(b)
+            if label in {"LoadClient", "Load config files", "Generate server config", "Restart WireGuard", "SSH Terminal", "Refresh Peer", "Exported Peer", "Add Peer", "Remove Peer"}:
+                b.setEnabled(False)
+                self.connection_required_buttons.append(b)
         row.setSpacing(4)
         v.addLayout(row)
 
@@ -1796,9 +1839,13 @@ class MainWindow(QMainWindow):
         interface_row.addWidget(self.interface_edit)
         save_running_button = QPushButton("SaveRunningConfig")
         save_running_button.clicked.connect(self.save_running_config)
+        save_running_button.setEnabled(False)
+        self.connection_required_buttons.append(save_running_button)
         interface_row.addWidget(save_running_button)
         ssh_auth_button = QPushButton("sshAuthen")
         ssh_auth_button.clicked.connect(self.ssh_public_key_authentication)
+        ssh_auth_button.setEnabled(False)
+        self.connection_required_buttons.append(ssh_auth_button)
         interface_row.addWidget(ssh_auth_button)
         interface_row.addStretch(1)
         self.logs_toggle = QPushButton("Hide Logs")
@@ -1838,6 +1885,10 @@ class MainWindow(QMainWindow):
         self.ssh_label = QLabel("Disconnected")
         v.addWidget(self.ssh_label)
         return p
+
+    def set_connection_controls_enabled(self, enabled):
+        for button in getattr(self, "connection_required_buttons", []):
+            button.setEnabled(bool(enabled))
 
     def toggle_work_logs(self, checked):
         if not hasattr(self, "work_splitter"):
@@ -1937,17 +1988,20 @@ class MainWindow(QMainWindow):
             b["priority_key"] = priority_key
             self.bs().save(b)
             self.ssh_label.setText(f"Connected to {host}:{port} ({auth_method})")
+            self.set_connection_controls_enabled(True)
             self.remote_output.append(
                 f"SSH connected using {auth_method}. Sudo password is kept separately for privileged commands. "
                 "WireGuard peers were not loaded. Click LoadClient when needed."
             )
             self.peer_list.setRowCount(0)
         except Exception as e:
+            self.set_connection_controls_enabled(False)
             self.ssh_label.setText("Connection failed")
             QMessageBox.critical(self, "SSH connection", str(e))
 
     def disconnect_ssh(self):
         self.ssh.disconnect()
+        self.set_connection_controls_enabled(False)
         self.ssh_label.setText("Disconnected")
         self.peer_list.setRowCount(0)
         if hasattr(self, "peer_select_all"):
@@ -2663,6 +2717,8 @@ class MainWindow(QMainWindow):
             checkbox.toggled.connect(self.update_client_master_checkbox)
             label = QLabel(description)
             label.setMinimumWidth(0)
+            label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            row_widget.mousePressEvent = lambda event, target=item: self.client_list.setCurrentItem(target)
             open_button = QPushButton("Open base folder")
             open_button.setToolTip("Open this Client profile's base folder")
             open_button.clicked.connect(lambda _=False, client=c: self.open_client_folder(client))
@@ -2671,6 +2727,27 @@ class MainWindow(QMainWindow):
             row_layout.addWidget(open_button)
             self.client_list.setItemWidget(item, row_widget)
         self.update_client_master_checkbox()
+        self.update_client_row_highlight()
+
+    def update_client_row_highlight(self, *_):
+        if not hasattr(self, "client_list"):
+            return
+        accent = {
+            "Minimal": "#8b9bb4", "Material": "#6750a4", "Nord": "#88c0d0", "Dracula": "#bd93f9",
+            "Solarized": "#268bd2", "Ocean": "#2196a6", "Forest": "#4f9b70", "Tokyo Night": "#7aa2f7",
+            "Catppuccin": "#cba6f7", "Gruvbox": "#d79921", "Everforest": "#a7c080", "Monokai": "#a6e22e",
+            "One Dark": "#61afef", "GitHub": "#0969da", "Rosé Pine": "#c4a7e7", "Synthwave": "#ff7edb",
+            "Cyberpunk": "#fcee0a", "Slate": "#94a3b8", "Mint": "#34d399", "Amber": "#f59e0b", "Crimson": "#f87171",
+        }.get(self.settings.color_mode, "#8b9bb4")
+        for index in range(self.client_list.count()):
+            item = self.client_list.item(index)
+            selected = item.isSelected()
+            row = self.client_list.itemWidget(item)
+            color = QColor(accent)
+            color.setAlpha(55)
+            item.setBackground(color if selected else QColor("transparent"))
+            if row:
+                row.setStyleSheet(f"background-color: rgba({color.red()},{color.green()},{color.blue()},55); border-radius: 6px;" if selected else "background: transparent;")
 
     def selected_clients(self):
         if not hasattr(self, "client_list"):
