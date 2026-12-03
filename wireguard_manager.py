@@ -26,7 +26,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import x25519
 
 from PySide6.QtCore import Qt, QSize, QTimer, QEvent
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QTextCursor
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QTextCursor, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView,
@@ -36,7 +36,7 @@ from PySide6.QtWidgets import (
     QProgressDialog, QSlider, QVBoxLayout, QWidget
 )
 
-APP_VERSION = "0.35-single-file"
+APP_VERSION = "v0.37"
 
 class Settings:
     def __init__(self, file, output, client, backend,
@@ -930,6 +930,87 @@ class SSHTerminalDialog(QDialog):
             super().closeEvent(event)
 
 
+class ClientConfigQrDialog(QDialog):
+    def __init__(self, config_path, client_folder, parent=None):
+        super().__init__(parent)
+        self.config_path = Path(config_path)
+        self.client_folder = Path(client_folder)
+        self.qr_image = None
+        self.setWindowTitle("ClientConfigQr")
+        self.setMinimumSize(440, 540)
+        layout = QVBoxLayout(self)
+
+        self.info_label = QLabel(f"Configuration: {self.config_path.name}")
+        self.info_label.setWordWrap(True)
+        layout.addWidget(self.info_label)
+
+        try:
+            import qrcode
+        except ImportError as exc:
+            raise RuntimeError(
+                "The QR code library is not installed. Install it with: python -m pip install qrcode"
+            ) from exc
+
+        config_text = self.config_path.read_text(encoding="utf-8")
+        qr = qrcode.QRCode(
+            version=None,
+            error_correction=qrcode.constants.ERROR_CORRECT_M,
+            box_size=8,
+            border=4,
+        )
+        qr.add_data(config_text)
+        qr.make(fit=True)
+        matrix = qr.get_matrix()
+        scale = 8
+        width = len(matrix[0]) * scale
+        height = len(matrix) * scale
+        image = QImage(width, height, QImage.Format.Format_RGB32)
+        image.fill(QColor("white"))
+        painter = QPainter(image)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("black"))
+        for y, row in enumerate(matrix):
+            for x, dark in enumerate(row):
+                if dark:
+                    painter.drawRect(x * scale, y * scale, scale, scale)
+        painter.end()
+        self.qr_image = image
+
+        self.qr_label = QLabel()
+        self.qr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.qr_label.setMinimumSize(380, 380)
+        self.qr_label.setPixmap(QPixmap.fromImage(image).scaled(
+            380, 380, Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.FastTransformation
+        ))
+        layout.addWidget(self.qr_label, 1)
+
+        warning = QLabel("This QR code contains the client configuration, including its private key. Keep it secret.")
+        warning.setWordWrap(True)
+        layout.addWidget(warning)
+
+        buttons = QHBoxLayout()
+        self.save_button = QPushButton("Save QR to client folder")
+        self.save_button.clicked.connect(self.save_qr)
+        close_button = QPushButton("Close")
+        close_button.clicked.connect(self.accept)
+        buttons.addWidget(self.save_button)
+        buttons.addStretch(1)
+        buttons.addWidget(close_button)
+        layout.addLayout(buttons)
+
+    def save_qr(self):
+        try:
+            self.client_folder.mkdir(parents=True, exist_ok=True)
+            target = self.client_folder / "client_config_qr.png"
+            if not self.qr_image.save(str(target), "PNG"):
+                raise OSError("Qt could not save the QR image.")
+            self.info_label.setText(f"Configuration: {self.config_path.name}\nQR saved: {target}")
+            QMessageBox.information(self, "ClientConfigQr", f"QR image saved to:\n{target}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Save QR", str(exc))
+
+
 class MainWindow(QMainWindow):
     NAV = ["Setting", "Backend", "Working", "Client", "Unity", "Help"]
 
@@ -1193,17 +1274,19 @@ class MainWindow(QMainWindow):
             "Save configuration": "Lưu cấu hình", "Application version": "Phiên bản ứng dụng",
             "Hide Logs": "Ẩn nhật ký", "Show Logs": "Hiện nhật ký",
             "WireGuard interface": "Giao diện WireGuard", "Backend profile": "Hồ sơ máy chủ",
-            "IP / Host": "IP / Máy chủ", "Port": "Cổng", "Password": "Mật khẩu",
-            "User / Password": "Người dùng / Mật khẩu", "SSH private key": "Khóa riêng SSH",
+            "IP": "IP", "Port": "Cổng", "Password": "Mật khẩu",
+            "User": "Người dùng", "SSH private key": "Khóa riêng SSH",
             "SSH public-key file": "Tệp khóa công khai SSH",
             "Remote authorized_keys file": "Tệp authorized_keys trên máy chủ",
             "Public key file content": "Nội dung tệp khóa công khai",
             "Append command preview": "Xem trước lệnh nối khóa",
             "Append": "Nối khóa", "Cancel": "Hủy", "Close": "Đóng",
             "Save": "Lưu", "Apply": "Áp dụng", "Copy": "Sao chép",
+            "This QR code contains the client configuration, including its private key. Keep it secret.": "Mã QR này chứa cấu hình máy khách, bao gồm khóa riêng. Hãy giữ bí mật.",
             "Show": "Hiện", "Hide": "Ẩn", "Check": "Kiểm tra",
             "Gen NewKey": "Tạo khóa mới", "Delete": "Xóa",
             "View Info": "Xem thông tin", "Open base folder": "Mở thư mục gốc",
+            "ClientConfigQr": "ClientConfigQr", "Save QR to client folder": "Lưu QR vào thư mục máy khách",
             "Work": "Điều khiển", "Connect": "Kết nối", "Disconnect": "Ngắt kết nối",
             "LoadClient": "Tải máy khách", "Load config files": "Tải tệp cấu hình",
             "Generate server config": "Tạo cấu hình máy chủ",
@@ -1334,6 +1417,7 @@ class MainWindow(QMainWindow):
             "Refresh Peer": "Làm mới Peer", "Exported Peer": "Peer đã xuất",
             "Add Peer": "Thêm Peer", "Remove Peer": "Xóa Peer",
             "View Info": "Xem thông tin", "Open base folder": "Mở thư mục gốc",
+            "ClientConfigQr": "ClientConfigQr", "Save QR to client folder": "Lưu QR vào thư mục máy khách",
             "Public IP check": "Kiểm tra IP công khai",
             "An error occurred while applying updates": "Đã xảy ra lỗi khi áp dụng cập nhật",
             "Use current folder": "Dùng thư mục hiện tại",
@@ -1492,11 +1576,13 @@ class MainWindow(QMainWindow):
             bg, panel, field = "#1e1f22", "#282a2e", "#202226"
             text, muted, border = "#e6e8eb", "#aab1bb", "#41454d"
             selected_text = "#ffffff"
+            indicator_border = "#858c98"
             disabled_bg, disabled_text = "#292b2f", "#777d86"
         else:
             bg, panel, field = "#f4f6f8", "#ffffff", "#ffffff"
             text, muted, border = "#20242a", "#626b76", "#d8dde4"
             selected_text = "#ffffff"
+            indicator_border = "#687586"
             disabled_bg, disabled_text = "#edf0f3", "#9aa1aa"
 
         qss = f"""
@@ -1579,7 +1665,21 @@ class MainWindow(QMainWindow):
         }}
         QCheckBox::indicator:unchecked {{
             background-color: {field};
-            border: 1px solid {border};
+            border: 1px solid {indicator_border};
+            border-radius: 3px;
+        }}
+        QTableWidget::indicator, QTableView::indicator {{
+            width: 15px;
+            height: 15px;
+        }}
+        QTableWidget::indicator:unchecked, QTableView::indicator:unchecked {{
+            background-color: {field};
+            border: 1px solid {indicator_border};
+            border-radius: 3px;
+        }}
+        QTableWidget::indicator:checked, QTableView::indicator:checked {{
+            background-color: {accent};
+            border: 1px solid {accent};
             border-radius: 3px;
         }}
         QListWidget, QTableWidget, QTreeWidget {{
@@ -3417,6 +3517,23 @@ class MainWindow(QMainWindow):
         v.addWidget(self.client_list, 1)
         return p
 
+    def show_client_config_qr(self, client):
+        try:
+            backend = self.bs().get(client.get("backend_profile_id", ""))
+            if not backend:
+                raise ValueError("Client's backend profile is missing.")
+            folder = self.client_folder(client, backend)
+            config_path = folder / (client.get("name", "client") + ".conf")
+            if not config_path.is_file():
+                raise FileNotFoundError(
+                    "Client configuration file was not found. Use 'Generate client config' first.\n\n"
+                    f"Expected file: {config_path}"
+                )
+            dialog = ClientConfigQrDialog(config_path, folder, self)
+            dialog.exec()
+        except Exception as exc:
+            QMessageBox.warning(self, "ClientConfigQr", str(exc))
+
     def open_client_folder(self, client):
         try:
             backend = self.bs().get(client.get("backend_profile_id", ""))
@@ -3499,11 +3616,15 @@ class MainWindow(QMainWindow):
             label.setMinimumWidth(0)
             label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             row_widget.mousePressEvent = lambda event, target=item: self.client_list.setCurrentItem(target)
+            qr_button = QPushButton("ClientConfigQr")
+            qr_button.setToolTip("Show a QR code for this Client profile's generated config")
+            qr_button.clicked.connect(lambda _=False, client=c: self.show_client_config_qr(client))
             open_button = QPushButton("Open base folder")
             open_button.setToolTip("Open this Client profile's base folder")
             open_button.clicked.connect(lambda _=False, client=c: self.open_client_folder(client))
             row_layout.addWidget(checkbox)
             row_layout.addWidget(label, 1)
+            row_layout.addWidget(qr_button)
             row_layout.addWidget(open_button)
             self.client_list.setItemWidget(item, row_widget)
         self.update_client_master_checkbox()
