@@ -6,21 +6,26 @@ import ipaddress
 import json
 import os
 import re
+import secrets
+import string
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
 import threading
 import time
+import tempfile
 import uuid
 import zipfile
 from pathlib import Path
 
 import paramiko
 from cryptography.hazmat.primitives import serialization
+
 from cryptography.hazmat.primitives.asymmetric import x25519
 
-from PySide6.QtCore import Qt, QSize, QTimer
+from PySide6.QtCore import Qt, QSize, QTimer, QEvent
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
@@ -28,22 +33,25 @@ from PySide6.QtWidgets import (
     QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMenu, QMessageBox, QPushButton, QSplitter,
     QStackedWidget, QTableWidget, QTableWidgetItem, QTextEdit,
-    QVBoxLayout, QWidget
+    QProgressDialog, QSlider, QVBoxLayout, QWidget
 )
 
-APP_VERSION = "0.24-single-file"
+APP_VERSION = "0.35-single-file"
 
 class Settings:
     def __init__(self, file, output, client, backend,
                  url_for_public_ipv4_check="https://ifconfig.me",
                  public_ipv4_check_toolcommand="curl", backup_folder=None,
-                 ui_style="Dark Mode", color_mode="Minimal"):
+                 ui_style="Dark Mode", color_mode="Minimal", language="vi"):
         self.file, self.output, self.client, self.backend = map(str, (file, output, client, backend))
         self.url_for_public_ipv4_check = str(url_for_public_ipv4_check or "https://ifconfig.me").strip()
         tool = str(public_ipv4_check_toolcommand or "curl").strip().lower()
         self.public_ipv4_check_toolcommand = tool if tool in ("curl", "wget") else "curl"
         self.backup_folder = str(backup_folder or (Path.cwd() / "backup"))
         self.ui_style = ui_style if ui_style in ("Dark Mode", "White Mode") else "Dark Mode"
+        self.language = str(language or "vi").lower()
+        if self.language not in ("en", "vi"):
+            self.language = "vi"
         self.color_mode = color_mode if color_mode in (
             "Minimal", "Material", "Nord", "Dracula", "Solarized", "Ocean", "Forest",
             "Tokyo Night", "Catppuccin", "Gruvbox", "Everforest", "Monokai", "One Dark",
@@ -75,7 +83,8 @@ class Settings:
                    data.get("PublicIpv4CheckToolCommand", "curl"),
                    data.get("backup_folder", root.parent / "backup"),
                    data.get("ui_style", "Dark Mode"),
-                   data.get("color_mode", "Minimal"))
+                   data.get("color_mode", "Minimal"),
+                   data.get("language", "vi"))
 
     def ensure(self):
         for p in (self.output, self.client, self.backend):
@@ -93,7 +102,8 @@ class Settings:
             "PublicIpv4CheckToolCommand": self.public_ipv4_check_toolcommand,
             "backup_folder": self.backup_folder,
             "ui_style": self.ui_style,
-            "color_mode": self.color_mode
+            "color_mode": self.color_mode,
+            "language": self.language
         }, indent=2), encoding="utf-8")
 
 
@@ -443,7 +453,7 @@ class RecordDialog(QDialog):
             if "key" in key.lower():
                 copy_button = QPushButton("Copy")
                 copy_button.setToolTip(f"Copy {label} to clipboard")
-                copy_button.setFixedWidth(58)
+                copy_button.setMinimumWidth(88)
                 copy_button.clicked.connect(
                     lambda checked=False, target=edit: QApplication.clipboard().setText(target.text())
                 )
@@ -921,7 +931,7 @@ class SSHTerminalDialog(QDialog):
 
 
 class MainWindow(QMainWindow):
-    NAV = ["Setting", "Backend", "Working", "Client", "Unity"]
+    NAV = ["Setting", "Backend", "Working", "Client", "Unity", "Help"]
 
     def __init__(self, settings: Settings):
         super().__init__()
@@ -930,10 +940,14 @@ class MainWindow(QMainWindow):
         self.current_backend = None
         self.sudo_password = ""
         self.interface = "wg0"
+        self.language = self.settings.language
+        self._translations = self._build_translations()
         self.setWindowTitle("WireGuard Manager")
         self.resize(1320, 850)
         self.build()
+        QApplication.instance().installEventFilter(self)
         self.apply_visual_style()
+        self.apply_language()
         self.refresh_all()
 
     def bs(self):
@@ -971,6 +985,19 @@ class MainWindow(QMainWindow):
             nav.addWidget(btn)
             self.nav_buttons.append(btn)
         nav.addStretch()
+        language_row = QWidget()
+        language_layout = QHBoxLayout(language_row)
+        language_layout.setContentsMargins(0, 0, 0, 0)
+        language_layout.setSpacing(6)
+        language_label = QLabel("Language")
+        language_layout.addWidget(language_label)
+        self.language_combo = QComboBox()
+        self.language_combo.addItem("Tiếng Việt", "vi")
+        self.language_combo.addItem("English", "en")
+        self.language_combo.setCurrentIndex(max(0, self.language_combo.findData(self.language)))
+        self.language_combo.currentIndexChanged.connect(self.change_language)
+        language_layout.addWidget(self.language_combo, 1)
+        nav.addWidget(language_row)
         hide_sidebar = QPushButton("‹ Hide sidebar")
         hide_sidebar.clicked.connect(self.hide_sidebar)
         nav.addWidget(hide_sidebar)
@@ -985,6 +1012,7 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.page_working())
         self.stack.addWidget(self.page_client())
         self.stack.addWidget(self.page_unity())
+        self.stack.addWidget(self.page_help())
         root.addWidget(self.show_sidebar_button)
         root.addWidget(self.sidebar)
         root.addWidget(self.stack, 1)
@@ -1047,7 +1075,13 @@ class MainWindow(QMainWindow):
         backup_browse.clicked.connect(lambda: self.pick_folder(backup_edit))
         backup_current = QPushButton("UseCurrent")
         backup_current.clicked.connect(lambda: self.set_current_store_folder(backup_edit, "backup"))
-        backup_layout.addWidget(backup_edit, 1); backup_layout.addWidget(backup_browse); backup_layout.addWidget(backup_current)
+        backup_open = QPushButton("Open")
+        backup_open.setToolTip("Open the backup folder in File Explorer")
+        backup_open.clicked.connect(lambda: self.open_backup_folder(backup_edit))
+        backup_layout.addWidget(backup_edit, 1)
+        backup_layout.addWidget(backup_browse)
+        backup_layout.addWidget(backup_current)
+        backup_layout.addWidget(backup_open)
         form.addRow("Backup folder", backup_row)
         v.addLayout(form)
 
@@ -1066,8 +1100,9 @@ class MainWindow(QMainWindow):
         visual_form.setVerticalSpacing(8)
 
         self.ui_style_combo = QComboBox()
-        self.ui_style_combo.addItems(["Dark Mode", "White Mode"])
-        self.ui_style_combo.setCurrentText(self.settings.ui_style)
+        self.ui_style_combo.addItem("Dark Mode", "Dark Mode")
+        self.ui_style_combo.addItem("White Mode", "White Mode")
+        self.ui_style_combo.setCurrentIndex(max(0, self.ui_style_combo.findData(self.settings.ui_style)))
         self.ui_style_combo.currentTextChanged.connect(self.preview_visual_style)
         visual_form.addRow("UI style", self.ui_style_combo)
 
@@ -1093,13 +1128,343 @@ class MainWindow(QMainWindow):
         fix_button.clicked.connect(self.fixing_current_folder)
         save = QPushButton("Save configuration")
         save.clicked.connect(self.save_settings)
-        actions.addWidget(backup_button); actions.addWidget(fix_button); actions.addWidget(save)
+        encrypted_backup_button = QPushButton("BackupWithEncrypt")
+        encrypted_backup_button.clicked.connect(self.backup_with_encrypt_dialog)
+        actions.addWidget(backup_button); actions.addWidget(encrypted_backup_button)
+        actions.addWidget(fix_button); actions.addWidget(save)
         v.addLayout(actions); v.addStretch()
         return p
 
+
+    def open_backup_folder(self, edit=None):
+        folder = Path((edit.text() if edit else self.settings.backup_folder).strip()).expanduser()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            if sys.platform == "win32":
+                os.startfile(str(folder))
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(folder)])
+            else:
+                subprocess.Popen(["xdg-open", str(folder)])
+        except Exception as exc:
+            QMessageBox.warning(self, "Backup folder", str(exc))
+
+    def _build_translations(self):
+        pairs = {
+            "Setting": "Cài đặt", "Settings": "Cài đặt",
+            "Backend": "Máy chủ", "Backend profiles": "Hồ sơ máy chủ",
+            "Working": "Điều khiển", "Working / SSH and WireGuard": "Điều khiển / SSH và WireGuard",
+            "Client": "Máy khách", "Client profiles": "Hồ sơ máy khách",
+            "Unity": "Công cụ", "Help": "Trợ giúp",
+            "Language": "Ngôn ngữ", "‹ Hide sidebar": "‹ Ẩn thanh bên",
+            "Show navigation sidebar": "Hiện thanh điều hướng",
+            "Browse": "Duyệt", "Browse…": "Duyệt…", "Open": "Mở",
+            "UseCurrent": "Dùng thư mục hiện tại", "Backup folder": "Thư mục sao lưu",
+            "Output folder": "Thư mục đầu ra", "Client folder": "Thư mục máy khách",
+            "Backend folder": "Thư mục máy chủ", "Tool command": "Lệnh công cụ",
+            "Visual style setting": "Thiết lập giao diện", "UI style": "Chế độ giao diện",
+            "Color mode": "Bảng màu", "Dark Mode": "Giao diện tối",
+            "White Mode": "Giao diện sáng", "Backup Setting": "Sao lưu cài đặt",
+            "BackupWithEncrypt": "Sao lưu có mã hóa",
+            "BackupWithEncrypt dialog": "Sao lưu có mã hóa",
+            "Source folder": "Thư mục nguồn", "Backup Specific backend": "Sao lưu máy chủ cụ thể",
+            "Select backend profiles to include": "Chọn hồ sơ máy chủ cần sao lưu",
+            "Select all": "Chọn tất cả", "Select none": "Bỏ chọn tất cả",
+            "Password length": "Độ dài mật khẩu",
+            "Uppercase": "Chữ hoa", "Lowercase": "Chữ thường",
+            "Use Number": "Dùng chữ số", "Use Symbol": "Dùng ký hiệu",
+            "Output password": "Mật khẩu được tạo", "Generate new": "Tạo mới",
+            "Password for encrypt": "Mật khẩu mã hóa",
+            "SaveRecovery": "Lưu mật khẩu khôi phục",
+            "Open backup folder": "Mở thư mục sao lưu",
+            "Archive method": "Phương thức nén",
+            "Executable path": "Đường dẫn chương trình",
+            "Select 7-Zip or WinRAR executable": "Chọn chương trình 7-Zip hoặc WinRAR",
+            "Choose 7-Zip or WinRAR": "Chọn 7-Zip hoặc WinRAR",
+            "7-Zip executable (*.exe)": "Tệp thực thi 7-Zip (*.exe)",
+            "WinRAR executable (*.exe)": "Tệp thực thi WinRAR (*.exe)",
+            "Create encrypted ZIP backup": "Tạo bản sao lưu ZIP có mã hóa",
+            "Create encrypted backup": "Tạo bản sao lưu mã hóa",
+            "Create encrypted ZIP backup": "Tạo bản sao lưu ZIP có mã hóa",
+            "Encrypted backup created successfully:": "Đã tạo bản sao lưu mã hóa thành công:",
+            "AES-256 encrypted ZIP backup created successfully:": "Đã tạo bản sao lưu ZIP mã hóa AES-256 thành công:",
+            "Select source folder": "Chọn thư mục nguồn",
+            "Fixing Current Folder": "Sửa thư mục hiện tại",
+            "Save configuration": "Lưu cấu hình", "Application version": "Phiên bản ứng dụng",
+            "Hide Logs": "Ẩn nhật ký", "Show Logs": "Hiện nhật ký",
+            "WireGuard interface": "Giao diện WireGuard", "Backend profile": "Hồ sơ máy chủ",
+            "IP / Host": "IP / Máy chủ", "Port": "Cổng", "Password": "Mật khẩu",
+            "User / Password": "Người dùng / Mật khẩu", "SSH private key": "Khóa riêng SSH",
+            "SSH public-key file": "Tệp khóa công khai SSH",
+            "Remote authorized_keys file": "Tệp authorized_keys trên máy chủ",
+            "Public key file content": "Nội dung tệp khóa công khai",
+            "Append command preview": "Xem trước lệnh nối khóa",
+            "Append": "Nối khóa", "Cancel": "Hủy", "Close": "Đóng",
+            "Save": "Lưu", "Apply": "Áp dụng", "Copy": "Sao chép",
+            "Show": "Hiện", "Hide": "Ẩn", "Check": "Kiểm tra",
+            "Gen NewKey": "Tạo khóa mới", "Delete": "Xóa",
+            "View Info": "Xem thông tin", "Open base folder": "Mở thư mục gốc",
+            "Work": "Điều khiển", "Connect": "Kết nối", "Disconnect": "Ngắt kết nối",
+            "LoadClient": "Tải máy khách", "Load config files": "Tải tệp cấu hình",
+            "Generate server config": "Tạo cấu hình máy chủ",
+            "Restart WireGuard": "Khởi động lại WireGuard",
+            "SSH Terminal": "Terminal SSH", "Refresh Peer": "Làm mới Peer",
+            "Exported Peer": "Peer đã xuất", "Add Peer": "Thêm Peer",
+            "Remove Peer": "Xóa Peer", "SaveRunningConfig": "Lưu cấu hình đang chạy",
+            "sshAuthen": "Xác thực SSH", "Disconnected": "Đã ngắt kết nối",
+            "Client profile": "Hồ sơ máy khách", "Name": "Tên",
+            "Description": "Mô tả", "Server Address": "Địa chỉ máy chủ",
+            "AddressClient": "Địa chỉ máy khách", "AllowedIps_OnClient": "AllowedIPs trên máy khách",
+            "AllowedIps_OnServer": "AllowedIPs trên máy chủ",
+            "AllowedIps_ForClient": "AllowedIPs dành cho máy khách",
+            "DNS": "DNS", "PersistentKeepalive": "PersistentKeepalive",
+            "PersistentKeepalive seconds": "PersistentKeepalive (giây)",
+            "Master switch: enable": "Bật công tắc chính",
+            "Include Dns": "Bao gồm DNS",
+            "persistentKeepalive": "Bật PersistentKeepalive",
+            "Generate key pair on create": "Tạo cặp khóa khi tạo",
+            "Single": "Một", "Multiple": "Nhiều",
+            "Key Generator": "Trình tạo khóa", "WireGuard Key Generator": "Trình tạo khóa WireGuard",
+            "Public key": "Khóa công khai", "Private key": "Khóa riêng",
+            "SaveCurrentPair": "Lưu cặp khóa hiện tại",
+            "Gen MultipleKey": "Tạo nhiều cặp khóa",
+            "How many keys": "Số lượng cặp khóa",
+            "Select an SSH private-key file": "Chọn tệp khóa riêng SSH",
+            "Hide value": "Ẩn giá trị", "Show value": "Hiện giá trị",
+            "Ready": "Sẵn sàng", "Shell: remote login shell (Bash / Zsh / Fish)": "Shell: shell đăng nhập từ xa (Bash / Zsh / Fish)",
+            "Connecting…": "Đang kết nối…", "Select": "Chọn",
+            "Start number": "Số bắt đầu", "AddressClient Start": "Địa chỉ máy khách bắt đầu",
+            "AddressClient End": "Địa chỉ máy khách kết thúc",
+            "Additional AllowedIps_OnClient": "AllowedIPs bổ sung trên máy khách",
+            "Additional AllowedIps_ForClient": "AllowedIPs bổ sung dành cho máy khách",
+            "Name preview": "Xem trước tên", "Description preview": "Xem trước mô tả",
+            "AddressClient preview": "Xem trước địa chỉ máy khách",
+            "AllowedIps_OnClient preview": "Xem trước AllowedIPs trên máy khách",
+            "AllowedIps_OnServer preview": "Xem trước AllowedIPs trên máy chủ",
+            "AllowedIps_ForClient preview": "Xem trước AllowedIPs dành cho máy khách",
+            "Mode": "Chế độ", "Output folder": "Thư mục đầu ra",
+            "Select a backend profile": "Chọn hồ sơ máy chủ",
+            "Network": "Mạng", "Current folder": "Thư mục hiện tại",
+            "View config": "Xem cấu hình", "Download": "Tải xuống",
+            "Server config": "Cấu hình máy chủ", "Key": "Khóa",
+            "Public IP check": "Kiểm tra IP công khai",
+            "Public IP check failed": "Kiểm tra IP công khai thất bại",
+            "Invalid backend profile": "Hồ sơ máy chủ không hợp lệ",
+            "Save profile": "Lưu hồ sơ", "Delete Client profiles": "Xóa hồ sơ máy khách",
+            "Batch Client profiles": "Tạo hàng loạt hồ sơ máy khách",
+            "Generate backend keys": "Tạo khóa máy chủ",
+            "Generate client keys": "Tạo khóa máy khách",
+            "SSH connection": "Kết nối SSH", "Remote files": "Tệp từ xa",
+            "Append SSH key": "Nối khóa SSH", "Restart": "Khởi động lại",
+            "Public key": "Khóa công khai", "Subnet migration": "Chuyển đổi subnet",
+            "Confirm migration": "Xác nhận chuyển đổi",
+            "Migration": "Chuyển đổi", "Duplicate": "Nhân bản",
+            "Client configs": "Cấu hình máy khách", "Peers": "Peer",
+            "Add client": "Thêm máy khách", "Add peer": "Thêm peer",
+            "Remove": "Gỡ bỏ", "Exported Client": "Máy khách đã xuất",
+            "LoadClient failed": "Tải máy khách thất bại",
+            "Select a backend profile.": "Hãy chọn hồ sơ máy chủ.",
+            "Connect to the backend first.": "Hãy kết nối máy chủ trước.",
+            "Connect to a backend first.": "Hãy kết nối máy chủ trước.",
+            "Connect to the matching backend before adding a client.": "Hãy kết nối đúng máy chủ trước khi thêm máy khách.",
+            "This Client profile belongs to a different backend.": "Hồ sơ máy khách này thuộc một máy chủ khác.",
+            "The Client profile must have a public key and AllowedIPs.": "Hồ sơ máy khách phải có khóa công khai và AllowedIPs.",
+            "Select client profiles.": "Hãy chọn hồ sơ máy khách.",
+            "Select clients from one backend.": "Hãy chọn máy khách thuộc cùng một máy chủ.",
+            "Create a backend first.": "Hãy tạo hồ sơ máy chủ trước.",
+            "Select at least one peer using the checkboxes.": "Hãy chọn ít nhất một peer bằng hộp kiểm.",
+            "No enabled client profiles for this backend.": "Không có hồ sơ máy khách đang bật cho máy chủ này.",
+            "Select and connect to a backend first.": "Hãy chọn và kết nối máy chủ trước.",
+            "Private key is required.": "Bắt buộc phải có khóa riêng.",
+            "Select a backend profile first.": "Hãy chọn hồ sơ máy chủ trước.",
+            "Select a backend or one of its client profiles first.": "Hãy chọn máy chủ hoặc một hồ sơ máy khách của máy chủ đó trước.",
+            "Select an SSH public-key file first.": "Hãy chọn tệp khóa công khai SSH trước.",
+            "Enter a valid remote authorized_keys path.": "Hãy nhập đường dẫn authorized_keys từ xa hợp lệ.",
+            "SSH public key appended successfully. Existing authorized_keys entries were preserved.": "Đã nối khóa công khai SSH thành công. Các mục authorized_keys hiện có được giữ nguyên.",
+            "Server public key saved and copied.": "Đã lưu và sao chép khóa công khai máy chủ.",
+            "Server public key copied.": "Đã sao chép khóa công khai máy chủ.",
+            "Running configuration saved for": "Đã lưu cấu hình đang chạy cho",
+            "SaveRunningConfig": "Lưu cấu hình đang chạy",
+            "sshPublicKeyAuthentication": "Xác thực khóa công khai SSH",
+            "Fix Current Folder": "Sửa thư mục hiện tại",
+            "Apply path updates": "Áp dụng cập nhật đường dẫn",
+            "No base_folder paths require updating.": "Không có đường dẫn base_folder nào cần cập nhật.",
+            "Select an existing application folder first.": "Hãy chọn thư mục ứng dụng hiện có trước.",
+            "Backup folder": "Thư mục sao lưu",
+            "Generate and save WireGuard key pairs": "Tạo và lưu các cặp khóa WireGuard",
+            "Generate a key pair or enter a private key.": "Tạo cặp khóa hoặc nhập khóa riêng.",
+            "Private key is valid; the matching public key is shown.": "Khóa riêng hợp lệ; khóa công khai tương ứng đang được hiển thị.",
+            "Private key is not valid. Enter a valid WireGuard private key.": "Khóa riêng không hợp lệ. Hãy nhập khóa riêng WireGuard hợp lệ.",
+            "New WireGuard key pair generated.": "Đã tạo cặp khóa WireGuard mới.",
+            "Each key pair will be saved in its own numbered folder.": "Mỗi cặp khóa sẽ được lưu trong một thư mục riêng có đánh số.",
+            "New": "Mới", "Edit": "Sửa", "Select all": "Chọn tất cả",
+            "Select none": "Bỏ chọn", "Enable": "Bật", "Enabled": "Đã bật",
+            "Disable": "Tắt", "Priority Key": "Ưu tiên khóa",
+            "Use SSH public-key authentication": "Dùng xác thực SSH bằng khóa công khai",
+            "Use original private key": "Dùng khóa riêng gốc",
+            "SaveConfig": "Lưu cấu hình", "Use sudo": "Dùng sudo",
+            "Use existing WireGuard keypair": "Dùng cặp khóa WireGuard hiện có",
+            "Create new WireGuard keypair": "Tạo cặp khóa WireGuard mới",
+            "Backend IP": "IP máy chủ", "SSH ports, comma-separated": "Các cổng SSH, phân cách bằng dấu phẩy",
+            "SSH username": "Tên người dùng SSH",
+            "SSH private-key file": "Tệp khóa riêng SSH",
+            "Server Address": "Địa chỉ máy chủ", "Ethernet Interface": "Giao diện Ethernet",
+            "ListenPort": "Cổng lắng nghe", "WireGuard folder": "Thư mục WireGuard",
+            "Backend public IP": "IP công khai máy chủ",
+            "Server public key (existing key mode)": "Khóa công khai máy chủ (chế độ khóa có sẵn)",
+            "Server private key (existing key mode)": "Khóa riêng máy chủ (chế độ khóa có sẵn)",
+            "From stored client profiles": "Từ hồ sơ máy khách đã lưu",
+            "Manual": "Thủ công", "Peer public key": "Khóa công khai Peer",
+            "AllowedIPs, e.g. 192.168.192.2/32": "AllowedIPs, ví dụ 192.168.192.2/32",
+            "Optional SSH private-key file": "Tệp khóa riêng SSH tùy chọn",
+            "Show or hide sudo password": "Hiện hoặc ẩn mật khẩu sudo",
+            "When enabled, SSH authenticates using the selected private key only. The Password field remains available for sudo commands.": "Khi bật, SSH chỉ xác thực bằng khóa riêng đã chọn. Trường Mật khẩu vẫn dùng cho lệnh sudo.",
+            "Select this backend profile": "Chọn hồ sơ máy chủ này",
+            "Run the configured public IPv4 check command on this backend": "Chạy lệnh kiểm tra IPv4 công khai đã cấu hình trên máy chủ này",
+            "Generate and replace the backend WireGuard key pair": "Tạo và thay thế cặp khóa WireGuard của máy chủ",
+            "Generate a new client key pair and replace both key fields": "Tạo cặp khóa máy khách mới và thay thế cả hai trường khóa",
+            "Generate server configuration": "Tạo cấu hình máy chủ",
+            "WireGuard folder": "Thư mục WireGuard",
+            "Public IP check": "Kiểm tra IP công khai",
+            "New WireGuard key pair generated.": "Đã tạo cặp khóa WireGuard mới.",
+            "Single": "Một", "Multiple": "Nhiều", "Batch": "Hàng loạt",
+            "Connect": "Kết nối", "Disconnect": "Ngắt kết nối",
+            "Load config files": "Tải tệp cấu hình", "Generate server config": "Tạo cấu hình máy chủ",
+            "Restart WireGuard": "Khởi động lại WireGuard", "SSH Terminal": "Terminal SSH",
+            "Refresh Peer": "Làm mới Peer", "Exported Peer": "Peer đã xuất",
+            "Add Peer": "Thêm Peer", "Remove Peer": "Xóa Peer",
+            "View Info": "Xem thông tin", "Open base folder": "Mở thư mục gốc",
+            "Public IP check": "Kiểm tra IP công khai",
+            "An error occurred while applying updates": "Đã xảy ra lỗi khi áp dụng cập nhật",
+            "Use current folder": "Dùng thư mục hiện tại",
+            "Backend profiles": "Hồ sơ máy chủ", "Client profiles": "Hồ sơ máy khách",
+            "Select all": "Chọn tất cả", "Select none": "Bỏ chọn",
+            "Generate Client config": "Tạo cấu hình máy khách",
+            "Generate Server config": "Tạo cấu hình máy chủ",
+            "Generate configs": "Tạo cấu hình", "Subnet migration": "Chuyển đổi subnet",
+            "Get Server public key": "Lấy khóa công khai máy chủ",
+            "Server public key": "Khóa công khai máy chủ",
+            "Client profile": "Hồ sơ máy khách", "Backend profile": "Hồ sơ máy chủ",
+            "Name": "Tên", "Description": "Mô tả", "Network": "Mạng",
+            "AddressClient": "Địa chỉ máy khách", "AllowedIPs": "AllowedIPs",
+            "AllowedIPs_OnClient": "AllowedIPs trên máy khách",
+            "AllowedIPs_OnServer": "AllowedIPs trên máy chủ",
+            "AllowedIPs_ForClient": "AllowedIPs dành cho máy khách",
+            "Include DNS": "Bao gồm DNS", "Persistent Keepalive": "PersistentKeepalive",
+            "Master switch": "Công tắc chính", "Enabled": "Đã bật",
+            "Use existing key pair": "Dùng cặp khóa hiện có",
+            "Create new key pair": "Tạo cặp khóa mới",
+            "Select a backend profile first.": "Hãy chọn hồ sơ máy chủ trước.",
+            "Connect to a backend first.": "Hãy kết nối máy chủ trước.",
+            "Connect to the backend first.": "Hãy kết nối máy chủ trước.",
+            "This can interrupt SSH.": "Thao tác này có thể làm gián đoạn SSH.",
+            "Existing authorized_keys entries were preserved.": "Các mục authorized_keys hiện có đã được giữ nguyên.",
+            "Open this Client profile's base folder": "Mở thư mục gốc của hồ sơ máy khách này",
+            "Select an SSH private-key file": "Chọn tệp khóa riêng SSH",
+            "Show or hide this value": "Hiện hoặc ẩn giá trị này",
+            "Copy {label} to clipboard": "Sao chép {label} vào bộ nhớ tạm",
+            "Backup folder": "Thư mục sao lưu",
+            "Backup created successfully": "Đã tạo bản sao lưu thành công",
+            "Settings saved.": "Đã lưu cài đặt.",
+            "No enabled client profiles for this backend.": "Máy chủ này không có hồ sơ máy khách đang bật.",
+            "Select and connect to a backend first.": "Hãy chọn và kết nối máy chủ trước.",
+            "No enabled client profiles": "Không có hồ sơ máy khách đang bật",
+        }
+        forward = dict(pairs)
+        reverse = {v: k for k, v in pairs.items()}
+        return {"vi": forward, "en": reverse}
+
+    def _translate_widget_tree(self, root):
+        translations = self._translations.get(self.language, {})
+        widgets = [root] + root.findChildren(QWidget)
+        for widget in widgets:
+            try:
+                if isinstance(widget, (QLabel, QPushButton, QCheckBox)):
+                    value = widget.text()
+                    translated = translations.get(value)
+                    if translated:
+                        widget.setText(translated)
+                if isinstance(widget, QLineEdit) and widget.placeholderText():
+                    translated = translations.get(widget.placeholderText())
+                    if translated:
+                        widget.setPlaceholderText(translated)
+                if isinstance(widget, QComboBox):
+                    for index in range(widget.count()):
+                        value = widget.itemText(index)
+                        translated = translations.get(value)
+                        if translated:
+                            widget.setItemText(index, translated)
+                if isinstance(widget, QMainWindow) or isinstance(widget, QDialog):
+                    title = widget.windowTitle()
+                    translated = translations.get(title)
+                    if translated:
+                        widget.setWindowTitle(translated)
+                if widget.toolTip():
+                    translated = translations.get(widget.toolTip())
+                    if translated:
+                        widget.setToolTip(translated)
+            except RuntimeError:
+                pass
+
+    def apply_language(self):
+        self._translate_widget_tree(self)
+        if hasattr(self, "help_text"):
+            self.load_help_file()
+
+    def change_language(self, *_):
+        if not hasattr(self, "language_combo"):
+            return
+        self.language = self.language_combo.currentData() or "vi"
+        self.settings.language = self.language
+        try:
+            self.settings.save()
+        except Exception as exc:
+            QMessageBox.warning(self, "Settings", str(exc))
+        self.apply_language()
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Show and isinstance(watched, (QDialog, QMessageBox)):
+            QTimer.singleShot(0, lambda target=watched: self._translate_widget_tree(target))
+        return super().eventFilter(watched, event)
+
+    def page_help(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        self.help_title = QLabel("Help")
+        layout.addWidget(self.help_title)
+        self.help_text = QTextEdit()
+        self.help_text.setReadOnly(True)
+        self.help_text.setAcceptRichText(True)
+        layout.addWidget(self.help_text, 1)
+        self.load_help_file()
+        return page
+
+    def load_help_file(self):
+        if not hasattr(self, "help_text"):
+            return
+        filename = "help_vi.md" if self.language == "vi" else "help_en.md"
+        help_path = Path.cwd() / filename
+        if help_path.exists():
+            try:
+                self.help_text.setMarkdown(help_path.read_text(encoding="utf-8"))
+                return
+            except Exception as exc:
+                self.help_text.setPlainText(f"Unable to load {filename}: {exc}")
+                return
+        fallback = (
+            "# Trợ giúp\n\n"
+            "Đặt tệp `help_vi.md` trong thư mục chạy ứng dụng để cung cấp hướng dẫn tiếng Việt.\n\n"
+            "Các hồ sơ được lưu trong thư mục cấu hình; hãy sao lưu trước khi thay đổi hoặc xóa dữ liệu."
+            if self.language == "vi" else
+            "# Help\n\n"
+            "Place `help_en.md` in the application's working directory to provide English help content.\n\n"
+            "Profiles are stored in the configured data folders. Back up your data before making destructive changes."
+        )
+        self.help_text.setMarkdown(fallback)
+
     def preview_visual_style(self, *_):
         if hasattr(self, "ui_style_combo") and hasattr(self, "color_mode_combo"):
-            self.settings.ui_style = self.ui_style_combo.currentText()
+            self.settings.ui_style = self.ui_style_combo.currentData() or "Dark Mode"
             self.settings.color_mode = self.color_mode_combo.currentText()
             self.apply_visual_style()
 
@@ -1294,7 +1659,7 @@ class MainWindow(QMainWindow):
         self.settings.url_for_public_ipv4_check = self.setting_edits["url_for_public_ipv4_check"].text().strip()
         self.settings.public_ipv4_check_toolcommand = self.setting_toolcommand.currentData()
         self.settings.backup_folder = self.setting_edits["backup_folder"].text().strip() or str(Path.cwd() / "backup")
-        self.settings.ui_style = self.ui_style_combo.currentText()
+        self.settings.ui_style = self.ui_style_combo.currentData() or "Dark Mode"
         self.settings.color_mode = self.color_mode_combo.currentText()
         if not self.settings.url_for_public_ipv4_check:
             QMessageBox.warning(self, "Settings", "UrlForPublicIpv4Check cannot be empty.")
@@ -1325,6 +1690,421 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Backup Setting", f"Backup created successfully:\n{archive}")
         except Exception as exc:
             QMessageBox.critical(self, "Backup Setting", str(exc))
+
+    @staticmethod
+    def _find_archive_executable(method):
+        names = ("7z.exe", "7zz.exe") if method == "7-Zip" else ("WinRAR.exe",)
+        for name in names:
+            found = shutil.which(name)
+            if found:
+                return str(Path(found).resolve())
+        if sys.platform == "win32":
+            candidates = []
+            program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+            program_files_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+            local_app_data = os.environ.get("LOCALAPPDATA", "")
+            if method == "7-Zip":
+                candidates.extend([
+                    Path(program_files) / "7-Zip" / "7z.exe",
+                    Path(program_files_x86) / "7-Zip" / "7z.exe",
+                    Path(local_app_data) / "Programs" / "7-Zip" / "7z.exe" if local_app_data else Path(""),
+                ])
+            else:
+                candidates.extend([
+                    Path(program_files) / "WinRAR" / "WinRAR.exe",
+                    Path(program_files_x86) / "WinRAR" / "WinRAR.exe",
+                ])
+            for candidate in candidates:
+                if candidate.is_file():
+                    return str(candidate)
+        return ""
+
+    def backup_with_encrypt_dialog(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("BackupWithEncrypt dialog")
+        dlg.resize(800, 540)
+        layout = QVBoxLayout(dlg)
+        form = QFormLayout()
+
+        source_row = QWidget()
+        source_layout = QHBoxLayout(source_row)
+        source_layout.setContentsMargins(0, 0, 0, 0)
+        source_edit = QLineEdit(str(Path.cwd() / "store"))
+        source_browse = QPushButton("Browse")
+        source_browse.clicked.connect(lambda: self._pick_backup_source_folder(source_edit))
+        source_layout.addWidget(source_edit, 1)
+        source_layout.addWidget(source_browse)
+        form.addRow("Source folder", source_row)
+
+        specific_backend_check = QCheckBox("Backup Specific backend")
+        specific_backend_check.setChecked(False)
+        form.addRow(specific_backend_check)
+
+        backend_selection_row = QWidget()
+        backend_selection_layout = QVBoxLayout(backend_selection_row)
+        backend_selection_layout.setContentsMargins(0, 0, 0, 0)
+        backend_selection_label = QLabel("Select backend profiles to include")
+        backend_selection_layout.addWidget(backend_selection_label)
+        backend_selection_list = QListWidget()
+        backend_selection_list.setMaximumHeight(145)
+        backend_profiles = self.bs().all()
+        for backend_profile in backend_profiles:
+            display_name = str(backend_profile.get("name") or "Unnamed backend")
+            display_ip = str(backend_profile.get("backend_ip") or "No address")
+            item = QListWidgetItem(f"{display_name}  ({display_ip})")
+            item.setData(Qt.ItemDataRole.UserRole, backend_profile.get("id"))
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Unchecked)
+            backend_selection_list.addItem(item)
+        backend_selection_layout.addWidget(backend_selection_list)
+        backend_selection_buttons = QWidget()
+        backend_selection_buttons_layout = QHBoxLayout(backend_selection_buttons)
+        backend_selection_buttons_layout.setContentsMargins(0, 0, 0, 0)
+        select_all_backends = QPushButton("Select all")
+        select_none_backends = QPushButton("Select none")
+        backend_selection_buttons_layout.addWidget(select_all_backends)
+        backend_selection_buttons_layout.addWidget(select_none_backends)
+        backend_selection_buttons_layout.addStretch(1)
+        backend_selection_layout.addWidget(backend_selection_buttons)
+        form.addRow(backend_selection_row)
+        backend_selection_row.setEnabled(False)
+        specific_backend_check.toggled.connect(backend_selection_row.setEnabled)
+        select_all_backends.clicked.connect(lambda: [
+            backend_selection_list.item(i).setCheckState(Qt.CheckState.Checked)
+            for i in range(backend_selection_list.count())
+        ])
+        select_none_backends.clicked.connect(lambda: [
+            backend_selection_list.item(i).setCheckState(Qt.CheckState.Unchecked)
+            for i in range(backend_selection_list.count())
+        ])
+
+        method_combo = QComboBox()
+        method_combo.addItems(["7-Zip", "WinRAR"])
+        form.addRow("Archive method", method_combo)
+
+        executable_row = QWidget()
+        executable_layout = QHBoxLayout(executable_row)
+        executable_layout.setContentsMargins(0, 0, 0, 0)
+        executable_edit = QLineEdit()
+        executable_browse = QPushButton("Browse")
+        executable_layout.addWidget(executable_edit, 1)
+        executable_layout.addWidget(executable_browse)
+        form.addRow("Executable path", executable_row)
+
+        def update_executable(method):
+            executable_edit.setText(self._find_archive_executable(method))
+
+        def browse_executable():
+            method = method_combo.currentText()
+            if method == "7-Zip":
+                file_filter = "7-Zip executable (*.exe);;All files (*)"
+            else:
+                file_filter = "WinRAR executable (*.exe);;All files (*)"
+            path, _ = QFileDialog.getOpenFileName(
+                dlg, "Select 7-Zip or WinRAR executable", executable_edit.text(), file_filter
+            )
+            if path:
+                executable_edit.setText(path)
+
+        method_combo.currentTextChanged.connect(update_executable)
+        executable_browse.clicked.connect(browse_executable)
+        update_executable(method_combo.currentText())
+
+        length_row = QWidget()
+        length_layout = QHBoxLayout(length_row)
+        length_layout.setContentsMargins(0, 0, 0, 0)
+        length_slider = QSlider(Qt.Orientation.Horizontal)
+        length_slider.setRange(6, 80)
+        length_slider.setValue(16)
+        length_value = QLabel("16")
+        length_value.setMinimumWidth(32)
+        length_layout.addWidget(length_slider, 1)
+        length_layout.addWidget(length_value)
+        form.addRow("Password length", length_row)
+
+        options_row = QWidget()
+        options_layout = QHBoxLayout(options_row)
+        options_layout.setContentsMargins(0, 0, 0, 0)
+        options = {}
+        for key in ("Uppercase", "Lowercase", "Use Number", "Use Symbol"):
+            checkbox = QCheckBox(key)
+            checkbox.setChecked(True)
+            options[key] = checkbox
+            options_layout.addWidget(checkbox)
+        form.addRow("Password options", options_row)
+
+        generated_row = QWidget()
+        generated_layout = QHBoxLayout(generated_row)
+        generated_layout.setContentsMargins(0, 0, 0, 0)
+        generated_edit = QLineEdit()
+        generated_edit.setReadOnly(True)
+        generate_button = QPushButton("Generate new")
+        copy_button = QPushButton("Copy")
+        copy_button.setMinimumWidth(88)
+        generated_layout.addWidget(generated_edit, 1)
+        generated_layout.addWidget(generate_button)
+        generated_layout.addWidget(copy_button)
+        form.addRow("Output password", generated_row)
+
+        encrypt_row = QWidget()
+        encrypt_layout = QHBoxLayout(encrypt_row)
+        encrypt_layout.setContentsMargins(0, 0, 0, 0)
+        encrypt_edit = QLineEdit()
+        encrypt_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        encrypt_edit.setPlaceholderText("Password used to encrypt the backup")
+        show_password = QCheckBox("Show")
+        show_password.toggled.connect(lambda visible: encrypt_edit.setEchoMode(
+            QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password
+        ))
+        save_recovery_button = QPushButton("SaveRecovery")
+        save_recovery_button.setToolTip("Save the current encryption password in the backup folder")
+        encrypt_layout.addWidget(encrypt_edit, 1)
+        encrypt_layout.addWidget(show_password)
+        encrypt_layout.addWidget(save_recovery_button)
+        form.addRow("Password for encrypt", encrypt_row)
+
+        def save_recovery_password():
+            password_value = encrypt_edit.text()
+            if not password_value:
+                QMessageBox.warning(dlg, "SaveRecovery", "Password for encrypt cannot be empty.")
+                return
+            recovery_folder = Path(
+                self.setting_edits["backup_folder"].text().strip() or (Path.cwd() / "backup")
+            ).expanduser()
+            try:
+                recovery_folder.mkdir(parents=True, exist_ok=True)
+                recovery_file = recovery_folder / f"{int(time.time())}_recoverypass"
+                suffix = 1
+                while recovery_file.exists():
+                    recovery_file = recovery_folder / f"{int(time.time())}_{suffix}_recoverypass"
+                    suffix += 1
+                recovery_file.write_text(password_value, encoding="utf-8")
+                QMessageBox.information(
+                    dlg, "SaveRecovery", f"Recovery password saved to:\n{recovery_file}"
+                )
+            except Exception as exc:
+                QMessageBox.critical(dlg, "SaveRecovery", str(exc))
+
+        save_recovery_button.clicked.connect(save_recovery_password)
+        layout.addLayout(form)
+
+        security_note = QLabel(
+            "Uses AES-256 encrypted ZIP. The password is passed to the selected archiver process; "
+            "avoid running this while untrusted users can inspect processes on this computer."
+        )
+        security_note.setWordWrap(True)
+        security_note.setObjectName("mutedText")
+        layout.addWidget(security_note)
+
+        def generate_password():
+            groups = []
+            if options["Uppercase"].isChecked():
+                groups.append(string.ascii_uppercase)
+            if options["Lowercase"].isChecked():
+                groups.append(string.ascii_lowercase)
+            if options["Use Number"].isChecked():
+                groups.append(string.digits)
+            if options["Use Symbol"].isChecked():
+                groups.append("!@#$%^&*()-_=+[]{}:,.?")
+            if not groups:
+                QMessageBox.warning(dlg, "Password generator", "Select at least one character type.")
+                return
+            length = length_slider.value()
+            if length < len(groups):
+                QMessageBox.warning(dlg, "Password generator", "Password length is too short for the selected character types.")
+                return
+            chars = [secrets.choice(group) for group in groups]
+            alphabet = "".join(groups)
+            chars.extend(secrets.choice(alphabet) for _ in range(length - len(chars)))
+            secrets.SystemRandom().shuffle(chars)
+            password = "".join(chars)
+            generated_edit.setText(password)
+            encrypt_edit.setText(password)
+
+        def password_options_changed(_checked=False):
+            if not any(checkbox.isChecked() for checkbox in options.values()):
+                number_checkbox = options["Use Number"]
+                number_checkbox.blockSignals(True)
+                number_checkbox.setChecked(True)
+                number_checkbox.blockSignals(False)
+            generate_password()
+
+        def password_length_changed(value):
+            length_value.setText(str(value))
+            generate_password()
+
+        for checkbox in options.values():
+            checkbox.toggled.connect(password_options_changed)
+
+        length_slider.valueChanged.connect(password_length_changed)
+        generate_button.clicked.connect(generate_password)
+        copy_button.clicked.connect(lambda: QApplication.clipboard().setText(generated_edit.text())
+                                    if generated_edit.text() else None)
+        generate_password()
+
+        button_row = QWidget()
+        button_layout = QHBoxLayout(button_row)
+        button_layout.setContentsMargins(0, 0, 0, 0)
+        open_backup_button = QPushButton("Open backup folder")
+        open_backup_button.clicked.connect(
+            lambda: self.open_backup_folder(self.setting_edits["backup_folder"])
+        )
+        button_layout.addWidget(open_backup_button)
+        button_layout.addStretch(1)
+        buttons = QDialogButtonBox()
+        create_button = buttons.addButton("Create encrypted ZIP backup", QDialogButtonBox.ButtonRole.AcceptRole)
+        cancel_button = buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
+        create_button.clicked.connect(dlg.accept)
+        cancel_button.clicked.connect(dlg.reject)
+        button_layout.addWidget(buttons)
+        layout.addWidget(button_row)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        source = Path(source_edit.text().strip()).expanduser().resolve()
+        password = encrypt_edit.text()
+        method = method_combo.currentText()
+        executable = Path(executable_edit.text().strip()).expanduser()
+        specific_backend = specific_backend_check.isChecked()
+        selected_backend_ids = {
+            backend_selection_list.item(i).data(Qt.ItemDataRole.UserRole)
+            for i in range(backend_selection_list.count())
+            if backend_selection_list.item(i).checkState() == Qt.CheckState.Checked
+        }
+        if not source.is_dir():
+            QMessageBox.warning(self, "BackupWithEncrypt", f"Source folder does not exist: {source}")
+            return
+        if not password:
+            QMessageBox.warning(self, "BackupWithEncrypt", "Password for encrypt cannot be empty.")
+            return
+        if not executable.is_file():
+            QMessageBox.warning(
+                self, "BackupWithEncrypt",
+                f"The selected {method} executable was not found. Install it or browse to its executable file."
+            )
+            return
+        if specific_backend and not selected_backend_ids:
+            QMessageBox.warning(self, "BackupWithEncrypt", "Select at least one backend profile to back up.")
+            return
+
+        destination = Path(self.setting_edits["backup_folder"].text().strip() or (Path.cwd() / "backup")).expanduser().resolve()
+        archive = destination / f"{int(time.time())}_backup.zip"
+        stage_context = None
+        try:
+            destination.mkdir(parents=True, exist_ok=True)
+            if specific_backend:
+                stage_context = tempfile.TemporaryDirectory(prefix="wgm_backup_")
+                archive_root = Path(stage_context.name)
+                staged_store = archive_root / source.name
+                staged_store.mkdir(parents=True, exist_ok=True)
+                backend_root = Path(self.settings.backend).expanduser().resolve()
+                client_root = Path(self.settings.client).expanduser().resolve()
+                backend_profiles = self.bs().all()
+                client_profiles = self.cs().all()
+                chosen_profiles = [b for b in backend_profiles if b.get("id") in selected_backend_ids]
+                copied_backend_dirs = 0
+                copied_backend_json = 0
+                copied_client_json = 0
+
+                for backend_profile in chosen_profiles:
+                    backend_id = backend_profile.get("id")
+                    profile_file = Path(backend_profile.get("_file", ""))
+                    if profile_file.is_file():
+                        target_profile_file = staged_store / "backend" / "profiles" / profile_file.name
+                        target_profile_file.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(profile_file, target_profile_file)
+                        copied_backend_json += 1
+
+                    base_folder_value = str(backend_profile.get("base_folder") or "").strip()
+                    if base_folder_value:
+                        backend_folder_path = Path(base_folder_value).expanduser()
+                        if not backend_folder_path.is_absolute():
+                            backend_folder_path = (Path.cwd() / backend_folder_path).resolve()
+                        else:
+                            backend_folder_path = backend_folder_path.resolve()
+                    else:
+                        backend_folder_path = backend_root / folder_name(
+                            backend_profile.get("number", 1), backend_profile.get("backend_ip", "unknown")
+                        )
+                    if backend_folder_path.is_dir():
+                        folder_name_for_backup = backend_folder_path.name or folder_name(
+                            backend_profile.get("number", 1), backend_profile.get("backend_ip", "unknown")
+                        )
+                        target_backend_folder = staged_store / "backend" / folder_name_for_backup
+                        if target_backend_folder.exists():
+                            shutil.rmtree(target_backend_folder)
+                        shutil.copytree(backend_folder_path, target_backend_folder)
+                        copied_backend_dirs += 1
+
+                    for client_profile in client_profiles:
+                        if client_profile.get("backend_profile_id") != backend_id:
+                            continue
+                        client_file = Path(client_profile.get("_file", ""))
+                        if not client_file.is_file():
+                            continue
+                        target_client_file = staged_store / "client" / "profiles" / client_file.name
+                        target_client_file.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(client_file, target_client_file)
+                        copied_client_json += 1
+
+                if copied_backend_json == 0:
+                    raise RuntimeError("No matching backend profile JSON files were found. Nothing was archived.")
+                archive_working_directory = archive_root
+                archive_source_name = source.name
+                backup_scope_message = (
+                    f"Specific backend backup: {len(chosen_profiles)} selected backend profile(s), "
+                    f"{copied_backend_dirs} backend folder(s), and {copied_client_json} related client profile(s)."
+                )
+            else:
+                archive_working_directory = source.parent
+                archive_source_name = source.name
+                backup_scope_message = "Full source folder backup."
+
+            if method == "7-Zip":
+                command = [
+                    str(executable), "a", "-tzip", "-mem=AES256", "-mx=5",
+                    f"-p{password}", str(archive), archive_source_name
+                ]
+            else:
+                command = [
+                    str(executable), "a", "-afzip", "-m5",
+                    f"-hp{password}", str(archive), archive_source_name
+                ]
+            result = subprocess.run(
+                command, cwd=str(archive_working_directory), capture_output=True, text=True,
+                encoding="utf-8", errors="replace", creationflags=(
+                    getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+                )
+            )
+            if result.returncode != 0 or not archive.is_file():
+                detail = (result.stderr or result.stdout or "The archiver returned an error.").strip()
+                raise RuntimeError(f"{method} failed (exit code {result.returncode}):\n{detail}")
+            self.settings.backup_folder = str(destination)
+            self.settings.save()
+            self.setting_edits["backup_folder"].setText(str(destination))
+            QMessageBox.information(
+                self, "BackupWithEncrypt",
+                f"AES-256 encrypted ZIP backup created successfully:\n{archive}\n\n"
+                f"Created with {method}. {backup_scope_message}\n"
+                "Open the ZIP with the selected archiver and enter the backup password. "
+                "Keep the password safe; it cannot be recovered."
+            )
+        except Exception as exc:
+            if archive.exists():
+                try:
+                    archive.unlink()
+                except OSError:
+                    pass
+            QMessageBox.critical(self, "BackupWithEncrypt", str(exc))
+        finally:
+            if stage_context is not None:
+                stage_context.cleanup()
+
+    @staticmethod
+    def _pick_backup_source_folder(edit):
+        folder = QFileDialog.getExistingDirectory(edit.window(), "Select source folder", edit.text())
+        if folder:
+            edit.setText(folder)
 
     def fixing_current_folder(self):
         dlg = QDialog(self)
@@ -2780,8 +3560,14 @@ class MainWindow(QMainWindow):
     def client_dialog(self, data=None, editing=False):
         d = dict(data or {})
         backends = self.bs().all()
-        dlg = QDialog(self); dlg.setWindowTitle("Client profile"); dlg.resize(600, 650)
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Client profile")
+        dlg.resize(650, 720)
         v = QVBoxLayout(dlg)
+
+        single_widget = QWidget()
+        single_layout = QVBoxLayout(single_widget)
+        single_layout.setContentsMargins(0, 0, 0, 0)
         form_widget = QWidget()
         form = QFormLayout(form_widget)
         form.setContentsMargins(0, 0, 0, 0)
@@ -2794,7 +3580,8 @@ class MainWindow(QMainWindow):
                 b["id"]
             )
         ix = combo.findData(d.get("backend_profile_id", self.client_backend.currentData() if hasattr(self, "client_backend") else None))
-        if ix >= 0: combo.setCurrentIndex(ix)
+        if ix >= 0:
+            combo.setCurrentIndex(ix)
         form.addRow("Backend profile", combo)
         edits = {}
         for key, label, default in self.client_fields():
@@ -2808,13 +3595,9 @@ class MainWindow(QMainWindow):
             edits[key] = e
             form.addRow(label, e)
 
-        # Key material is editable only when editing an existing client.
-        # New clients continue to use the Generate key pair on create option.
         if editing:
-            for key, label in (("client_public_key", "Public key"),
-                               ("client_private_key", "Private key")):
+            for key, label in (("client_public_key", "Public key"), ("client_private_key", "Private key")):
                 field = QLineEdit(str(d.get(key, "")))
-                # Public key is deliberately visible by default; private key remains masked.
                 if key == "client_private_key":
                     field.setEchoMode(QLineEdit.EchoMode.Password)
                     show = QPushButton("Show")
@@ -2838,14 +3621,8 @@ class MainWindow(QMainWindow):
                 line.addWidget(copy_button)
                 edits[key] = field
                 form.addRow(label, holder)
+        single_layout.addWidget(form_widget, 0, Qt.AlignmentFlag.AlignTop)
 
-        # Keep all form rows grouped at their natural height. This prevents
-        # Qt from stretching the Public key / Private key rows apart.
-        v.addWidget(form_widget, 0, Qt.AlignmentFlag.AlignTop)
-
-        # New profiles are prefilled from the selected backend's WireGuard
-        # Server Address. Existing profile values remain untouched until the
-        # user explicitly changes the backend selection.
         def fill_client_network_fields(*_):
             backend = self.bs().get(combo.currentData()) if combo.currentData() else None
             if not backend:
@@ -2861,7 +3638,6 @@ class MainWindow(QMainWindow):
                         used.add(ipaddress.ip_interface(profile.get("address_client", "")).ip)
                     except ValueError:
                         pass
-                # Allocate the first available host after the server address.
                 candidate_int = int(network.network_address) + 1
                 server_ip = interface.ip
                 max_int = int(network.broadcast_address) if network.version == 4 else (1 << network.max_prefixlen) - 1
@@ -2888,12 +3664,149 @@ class MainWindow(QMainWindow):
         for key, label, default in self.client_checks():
             if editing and key == "generate_key_on_create":
                 continue
-            cb = QCheckBox(label); cb.setChecked(bool(d.get(key, default))); checks[key] = cb; v.addWidget(cb)
+            cb = QCheckBox(label)
+            cb.setChecked(bool(d.get(key, default)))
+            checks[key] = cb
+            single_layout.addWidget(cb)
+        single_layout.addStretch(1)
+
+        batch_widget = QWidget()
+        batch_layout = QVBoxLayout(batch_widget)
+        batch_layout.setContentsMargins(0, 0, 0, 0)
+        batch_form = QFormLayout()
+        batch_form.setContentsMargins(0, 0, 0, 0)
+        batch_form.setVerticalSpacing(8)
+        batch_form.setHorizontalSpacing(8)
+        batch_backend = QComboBox()
+        for b in backends:
+            batch_backend.addItem(
+                f"{b.get('number')} || {b.get('name')} || {b.get('backend_ip')} || Server Address: {b.get('address', 'not set')}",
+                b["id"]
+            )
+        preferred_backend = d.get("backend_profile_id", self.client_backend.currentData() if hasattr(self, "client_backend") else None)
+        batch_ix = batch_backend.findData(preferred_backend)
+        if batch_ix >= 0:
+            batch_backend.setCurrentIndex(batch_ix)
+        batch_form.addRow("Backend profile", batch_backend)
+
+        batch_start_number = QLineEdit(str(self.cs().next_number(batch_backend.currentData()) if batch_backend.currentData() else 1))
+        batch_start = QLineEdit()
+        batch_end = QLineEdit()
+        extra_on_client = QLineEdit()
+        extra_for_client = QLineEdit()
+        batch_dns = QLineEdit(str(d.get("dns", "8.8.8.8, 8.8.4.4")))
+        batch_keepalive = QLineEdit(str(d.get("persistent_keepalive_seconds", 60)))
+        batch_form.addRow("Start number", batch_start_number)
+        batch_form.addRow("AddressClient Start", batch_start)
+        batch_form.addRow("AddressClient End", batch_end)
+        batch_form.addRow("DNS", batch_dns)
+        batch_form.addRow("PersistentKeepalive seconds", batch_keepalive)
+        batch_form.addRow("Additional AllowedIps_OnClient", extra_on_client)
+        batch_form.addRow("Additional AllowedIps_ForClient", extra_for_client)
+        batch_layout.addLayout(batch_form)
+
+        preview_form = QFormLayout()
+        preview_form.setContentsMargins(0, 8, 0, 0)
+        preview_form.setVerticalSpacing(6)
+        preview_form.addRow("Name preview", QLabel())
+        preview_form.addRow("Description preview", QLabel())
+        preview_form.addRow("AddressClient preview", QLabel())
+        preview_form.addRow("AllowedIps_OnClient preview", QLabel())
+        preview_form.addRow("AllowedIps_OnServer preview", QLabel())
+        preview_form.addRow("AllowedIps_ForClient preview", QLabel())
+        preview_labels = [preview_form.itemAt(i, QFormLayout.ItemRole.FieldRole).widget() for i in range(6)]
+        for label in preview_labels:
+            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            label.setWordWrap(True)
+        batch_layout.addLayout(preview_form)
+        batch_checks = {}
+        for key, label, default in self.client_checks():
+            cb = QCheckBox(label)
+            cb.setChecked(bool(d.get(key, default)))
+            batch_checks[key] = cb
+            batch_layout.addWidget(cb)
+        batch_layout.addStretch(1)
+
+        batch_timestamp = str(int(time.time()))
+        def update_batch_defaults(*_):
+            backend = self.bs().get(batch_backend.currentData()) if batch_backend.currentData() else None
+            if not backend:
+                return
+            if not batch_start_number.hasFocus():
+                batch_start_number.setText(str(self.cs().next_number(backend["id"])))
+            try:
+                server_interface = ipaddress.ip_interface(backend.get("address", ""))
+                network = server_interface.network
+                host_prefix = 32 if network.version == 4 else 128
+                first_host = int(server_interface.ip) + 1
+                last_host = int(network.broadcast_address) - 1 if network.version == 4 else int(network.network_address) + network.num_addresses - 1
+                if not batch_start.hasFocus() or not batch_start.text().strip():
+                    candidate = first_host
+                    if candidate == int(server_interface.ip):
+                        candidate += 1
+                    batch_start.setText(f"{ipaddress.ip_address(candidate)}/{host_prefix}")
+                if not batch_end.hasFocus() or not batch_end.text().strip():
+                    candidate = last_host
+                    if candidate == int(server_interface.ip):
+                        candidate -= 1
+                    batch_end.setText(f"{ipaddress.ip_address(candidate)}/{host_prefix}")
+            except Exception:
+                if not batch_start.hasFocus():
+                    batch_start.clear()
+                if not batch_end.hasFocus():
+                    batch_end.clear()
+            update_batch_preview()
+
+        def update_batch_preview(*_):
+            backend = self.bs().get(batch_backend.currentData()) if batch_backend.currentData() else None
+            try:
+                start_interface = ipaddress.ip_interface(batch_start.text().strip())
+                first_address = str(start_interface.ip)
+                prefix = 32 if start_interface.version == 4 else 128
+                first_cidr = f"{first_address}/{prefix}"
+            except Exception:
+                first_cidr = "Invalid start address"
+            try:
+                number = int(batch_start_number.text().strip())
+                if number < 1:
+                    raise ValueError
+                name_preview = f"{batch_timestamp}_batch_{number}"
+            except Exception:
+                name_preview = "Enter a valid start number"
+            server_address = backend.get("address", "not set") if backend else "not set"
+            extra_client = extra_on_client.text().strip()
+            extra_for = extra_for_client.text().strip()
+            preview_labels[0].setText(name_preview)
+            preview_labels[1].setText(f"batch generated on Server Address {server_address}")
+            preview_labels[2].setText(first_cidr)
+            preview_labels[3].setText(first_cidr + (", " + extra_client if extra_client else ""))
+            preview_labels[4].setText(first_cidr)
+            preview_labels[5].setText(first_cidr + (", " + extra_for if extra_for else ""))
+
+        batch_backend.currentIndexChanged.connect(update_batch_defaults)
+        batch_start_number.textChanged.connect(update_batch_preview)
+        batch_start.textChanged.connect(update_batch_preview)
+        batch_end.textChanged.connect(update_batch_preview)
+        extra_on_client.textChanged.connect(update_batch_preview)
+        extra_for_client.textChanged.connect(update_batch_preview)
+        update_batch_defaults()
+
+        stack = QStackedWidget()
+        stack.addWidget(single_widget)
+        stack.addWidget(batch_widget)
+        v.addWidget(stack, 1)
+
         dialog_actions = QHBoxLayout()
+        mode_combo = QComboBox()
+        mode_combo.addItems(["Single", "Batch"])
+        mode_combo.setCurrentIndex(0)
+        mode_combo.setEnabled(not editing)
+        mode_combo.currentIndexChanged.connect(stack.setCurrentIndex)
+        if not editing:
+            dialog_actions.addWidget(mode_combo)
         if editing:
             generate_button = QPushButton("Gen NewKey")
             generate_button.setToolTip("Generate a new client key pair and replace both key fields")
-
             def generate_new_client_keypair():
                 answer = QMessageBox.question(
                     dlg, "Generate new client keys",
@@ -2909,7 +3822,6 @@ class MainWindow(QMainWindow):
                     edits["client_private_key"].setText(private_key)
                 except Exception as exc:
                     QMessageBox.critical(dlg, "Generate client keys", str(exc))
-
             generate_button.clicked.connect(generate_new_client_keypair)
             dialog_actions.addWidget(generate_button)
         dialog_actions.addStretch(1)
@@ -2920,41 +3832,129 @@ class MainWindow(QMainWindow):
         dialog_actions.addWidget(save_button)
         dialog_actions.addWidget(cancel_button)
         v.addLayout(dialog_actions)
-        if dlg.exec() != QDialog.DialogCode.Accepted: return None
-        data = {k:(e.toPlainText() if isinstance(e, QTextEdit) else e.text()).strip()
-                for k,e in edits.items()}
+
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return None
+        if not editing and mode_combo.currentIndex() == 1:
+            try:
+                backend = self.bs().get(batch_backend.currentData())
+                if not backend:
+                    raise ValueError("Select a backend profile.")
+                server_interface = ipaddress.ip_interface(backend.get("address", ""))
+                network = server_interface.network
+                start_interface = ipaddress.ip_interface(batch_start.text().strip())
+                end_interface = ipaddress.ip_interface(batch_end.text().strip())
+                if start_interface.version != network.version or end_interface.version != network.version:
+                    raise ValueError("The client range address family must match the server network.")
+                start_ip, end_ip = start_interface.ip, end_interface.ip
+                if start_ip not in network or end_ip not in network:
+                    raise ValueError(f"Both range endpoints must be inside the server network {network}.")
+                if int(start_ip) > int(end_ip):
+                    raise ValueError("AddressClient Start must be less than or equal to AddressClient End.")
+                if start_ip == server_interface.ip or end_ip == server_interface.ip:
+                    raise ValueError("The client range cannot include the server address.")
+                if network.version == 4 and (int(start_ip) <= int(network.network_address) or int(end_ip) >= int(network.broadcast_address)):
+                    raise ValueError("The range cannot include the network or broadcast address.")
+                start_number = int(batch_start_number.text().strip())
+                if start_number < 1:
+                    raise ValueError("Start number must be 1 or greater.")
+                extras_client = [x.strip() for x in extra_on_client.text().split(",") if x.strip()]
+                extras_for = [x.strip() for x in extra_for_client.text().split(",") if x.strip()]
+                for item in extras_client + extras_for:
+                    ipaddress.ip_network(item, strict=False)
+                dns_value = batch_dns.text().strip()
+                keepalive_value = int(batch_keepalive.text().strip())
+                if keepalive_value < 0:
+                    raise ValueError("PersistentKeepalive seconds cannot be negative.")
+                host_prefix = 32 if network.version == 4 else 128
+                count = int(end_ip) - int(start_ip) + 1
+                existing_ips = set()
+                existing_numbers = set()
+                for profile in self.cs().all():
+                    if profile.get("backend_profile_id") == backend["id"]:
+                        try:
+                            existing_ips.add(int(ipaddress.ip_interface(profile.get("address_client", "")).ip))
+                        except ValueError:
+                            pass
+                        try:
+                            existing_numbers.add(int(profile.get("number", 0)))
+                        except (TypeError, ValueError):
+                            pass
+                if int(start_ip) <= int(server_interface.ip) <= int(end_ip):
+                    raise ValueError("The selected range includes the server address.")
+                collision_value = next((value for value in range(int(start_ip), int(end_ip) + 1)
+                                        if value in existing_ips), None)
+                if collision_value is not None:
+                    raise ValueError(f"Client address {ipaddress.ip_address(collision_value)} is already assigned to an existing profile.")
+                number_collision = next((value for value in range(start_number, start_number + count)
+                                         if value in existing_numbers), None)
+                if number_collision is not None:
+                    raise ValueError(f"Client profile number {number_collision} is already in use for this backend.")
+                if count > 5000:
+                    answer = QMessageBox.question(
+                        dlg, "Create large batch",
+                        f"This will create {count:,} Client profiles. This may take some time and create many files. Continue?",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No
+                    )
+                    if answer != QMessageBox.StandardButton.Yes:
+                        return None
+                return {
+                    "_batch": True,
+                    "backend_profile_id": backend["id"],
+                    "server_address": backend.get("address", ""),
+                    "timestamp": batch_timestamp,
+                    "start_number": start_number,
+                    "start_ip": str(start_ip),
+                    "end_ip": str(end_ip),
+                    "host_prefix": host_prefix,
+                    "count": count,
+                    "extra_allowed_ips_on_client": extras_client,
+                    "extra_allowed_ips_for_client": extras_for,
+                    "dns": dns_value,
+                    "persistent_keepalive_seconds": keepalive_value,
+                    "checks": {key: checkbox.isChecked() for key, checkbox in batch_checks.items()},
+                }
+            except Exception as exc:
+                QMessageBox.warning(dlg, "Batch Client profiles", str(exc))
+                return None
+
+        result = {k: (e.toPlainText() if isinstance(e, QTextEdit) else e.text()).strip()
+                  for k, e in edits.items()}
         if not editing:
-            data["client_public_key"] = d.get("client_public_key", "")
-            data["client_private_key"] = d.get("client_private_key", "")
-        data["backend_profile_id"] = combo.currentData()
-        data.update({k:c.isChecked() for k,c in checks.items()})
+            result["client_public_key"] = d.get("client_public_key", "")
+            result["client_private_key"] = d.get("client_private_key", "")
+        result["backend_profile_id"] = combo.currentData()
+        result.update({k: c.isChecked() for k, c in checks.items()})
         try:
-            ipaddress.ip_interface(data["address_client"])
+            ipaddress.ip_interface(result["address_client"])
             for key in ("allowed_ips_on_client", "allowed_ips_on_server", "allowed_ips_for_client"):
-                for part in data[key].split(","): ipaddress.ip_network(part.strip(), strict=False)
-            data["persistent_keepalive_seconds"] = int(data["persistent_keepalive_seconds"])
+                for part in result[key].split(","):
+                    ipaddress.ip_network(part.strip(), strict=False)
+            result["persistent_keepalive_seconds"] = int(result["persistent_keepalive_seconds"])
             if editing:
-                private_key = data.get("client_private_key", "").strip()
-                public_key = data.get("client_public_key", "").strip()
+                private_key = result.get("client_private_key", "").strip()
+                public_key = result.get("client_public_key", "").strip()
                 if private_key and not public_key:
                     public_key = public_from_private(private_key)
-                    data["client_public_key"] = public_key
+                    result["client_public_key"] = public_key
                 elif private_key and public_key and public_from_private(private_key) != public_key:
                     raise ValueError("The public key does not match the private key.")
-                # A public-key-only profile is valid. This is useful for imported
-                # peers where the private key is intentionally not stored locally.
-            if not data["name"]: raise ValueError("Client name is required.")
-            if not data["backend_profile_id"]: raise ValueError("Select a backend profile.")
-        except Exception as e:
-            QMessageBox.warning(self, "Client profile", str(e)); return None
-        return data
+            if not result["name"]:
+                raise ValueError("Client name is required.")
+            if not result["backend_profile_id"]:
+                raise ValueError("Select a backend profile.")
+        except Exception as exc:
+            QMessageBox.warning(self, "Client profile", str(exc))
+            return None
+        return result
 
-    def save_client(self, data, old=None):
+    def save_client(self, data, old=None, refresh=True, number=None):
         if old:
             data["id"], data["number"] = old["id"], old["number"]
         else:
             data["id"] = str(uuid.uuid4())
-            data["number"] = self.cs().next_number(data["backend_profile_id"])
+            data["number"] = number if number is not None else self.cs().next_number(data["backend_profile_id"])
         existing = [c for c in self.cs().all() if c.get("backend_profile_id") == data["backend_profile_id"] and c.get("id") != data["id"]]
         duplicate = duplicate_ip(data["address_client"], existing)
         if duplicate: raise ValueError(f"Address already assigned to {duplicate}.")
@@ -2970,14 +3970,71 @@ class MainWindow(QMainWindow):
             data["client_private_key"], data["client_public_key"] = private, public
             write_secret(folder / "client_private.key", private)
             write_secret(folder / "client_public.key", public)
-        self.cs().save(data); self.refresh_clients()
+        self.cs().save(data)
+        if refresh:
+            self.refresh_clients()
+
+    def create_batch_clients(self, batch):
+        backend = self.bs().get(batch["backend_profile_id"])
+        if not backend:
+            raise ValueError("Backend profile does not exist.")
+        store = self.cs()
+        created = 0
+        progress = QProgressDialog("Creating Client profiles...", "", 0, batch["count"], self)
+        progress.setWindowTitle("Batch Client profiles")
+        progress.setCancelButton(None)
+        progress.setMinimumDuration(0)
+        progress.setValue(0)
+        try:
+            for offset in range(batch["count"]):
+                address = ipaddress.ip_address(int(ipaddress.ip_address(batch["start_ip"])) + offset)
+                address_cidr = f"{address}/{batch['host_prefix']}"
+                number = batch["start_number"] + offset
+                data = {
+                    "id": str(uuid.uuid4()),
+                    "number": number,
+                    "name": f"{batch['timestamp']}_batch_{number}",
+                    "description": f"batch generated on Server Address {batch['server_address']}",
+                    "backend_profile_id": batch["backend_profile_id"],
+                    "address_client": address_cidr,
+                    "allowed_ips_on_client": ", ".join([address_cidr] + batch["extra_allowed_ips_on_client"]),
+                    "allowed_ips_on_server": address_cidr,
+                    "allowed_ips_for_client": ", ".join([address_cidr] + batch["extra_allowed_ips_for_client"]),
+                    "dns": batch["dns"],
+                    "persistent_keepalive_seconds": batch["persistent_keepalive_seconds"],
+                    **batch["checks"],
+                }
+                folder = self.client_folder(data, backend)
+                data["base_folder"] = str(folder)
+                if data.get("generate_key_on_create"):
+                    private, public = generate_keypair()
+                    data["client_private_key"] = private
+                    data["client_public_key"] = public
+                    write_secret(folder / "client_private.key", private)
+                    write_secret(folder / "client_public.key", public)
+                store.save(data)
+                created += 1
+                if created % 100 == 0 or created == batch["count"]:
+                    progress.setLabelText(f"Creating Client profiles... {created:,} / {batch['count']:,}")
+                    progress.setValue(created)
+                    QApplication.processEvents()
+        finally:
+            progress.close()
+            self.refresh_clients()
+        return created
 
     def new_client(self):
         if not self.bs().all(): QMessageBox.warning(self, "Client", "Create a backend first."); return
         d = self.client_dialog()
         if d:
-            try: self.save_client(d)
-            except Exception as e: QMessageBox.critical(self, "Client", str(e))
+            try:
+                if d.get("_batch"):
+                    count = self.create_batch_clients(d)
+                    QMessageBox.information(self, "Batch Client profiles", f"Successfully created {count:,} Client profile(s).")
+                else:
+                    self.save_client(d)
+            except Exception as e:
+                QMessageBox.critical(self, "Client", str(e))
 
     def edit_client(self):
         selected = self.selected_clients()
@@ -2999,10 +4056,37 @@ class MainWindow(QMainWindow):
 
     def delete_clients(self):
         selected = self.selected_clients()
-        if not selected: return
-        if QMessageBox.question(self, "Delete", f"Delete {len(selected)} profile(s)? Key folders remain on disk.") != QMessageBox.StandardButton.Yes: return
-        for c in selected: self.cs().delete(c)
+        if not selected:
+            return
+        answer = QMessageBox.question(
+            self, "Delete Client profiles",
+            f"Delete {len(selected)} Client profile(s) and their associated client folders?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        errors = []
+        for client in selected:
+            try:
+                backend = self.bs().get(client.get("backend_profile_id", ""))
+                if backend:
+                    backend_root = self.backend_folder(backend).resolve()
+                    expected_folder = (
+                        backend_root /
+                        folder_name(client.get("number", 1), client.get("address_client", "unknown"))
+                    ).resolve()
+                    if expected_folder.parent == backend_root and expected_folder.exists():
+                        shutil.rmtree(expected_folder)
+                self.cs().delete(client)
+            except Exception as exc:
+                errors.append(f"{client.get('name', client.get('id', 'Client'))}: {exc}")
         self.refresh_clients()
+        if errors:
+            QMessageBox.warning(self, "Delete Client profiles",
+                                "Some profile folders or records could not be fully deleted:\n\n" +
+                                "\n".join(errors))
 
     def set_client_enabled(self, enabled):
         for c in self.selected_clients():
@@ -3104,11 +4188,217 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Public key", str(e))
 
     def page_unity(self):
-        p = QWidget(); v = QVBoxLayout(p)
+        p = QWidget()
+        v = QVBoxLayout(p)
         v.addWidget(QLabel("Unity"))
-        v.addWidget(QLabel("Reserved for multi-backend bulk actions and synchronization workflows."))
+        key_generator_button = QPushButton("Key Generator")
+        key_generator_button.setMinimumHeight(42)
+        key_generator_button.setToolTip("Generate and save WireGuard key pairs")
+        key_generator_button.clicked.connect(self.open_key_generator)
+        v.addWidget(key_generator_button, 0, Qt.AlignmentFlag.AlignLeft)
         v.addStretch()
         return p
+
+    def open_key_generator(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("WireGuard Key Generator")
+        dlg.resize(680, 520)
+        root = QVBoxLayout(dlg)
+
+        mode = QComboBox()
+        mode.addItems(["Single", "Multiple"])
+        root.addWidget(mode, 0, Qt.AlignmentFlag.AlignLeft)
+
+        stack = QStackedWidget()
+        root.addWidget(stack, 1)
+
+        single_page = QWidget()
+        single_layout = QVBoxLayout(single_page)
+        single_form = QFormLayout()
+        single_output = QLineEdit(str(Path.cwd() / "output" / "unity"))
+        single_browse = QPushButton("Browse")
+        single_output_row = QWidget()
+        single_output_layout = QHBoxLayout(single_output_row)
+        single_output_layout.setContentsMargins(0, 0, 0, 0)
+        single_output_layout.addWidget(single_output, 1)
+        single_output_layout.addWidget(single_browse)
+        single_form.addRow("Output folder", single_output_row)
+
+        public_edit = QLineEdit()
+        private_edit = QLineEdit()
+        private_edit.setEchoMode(QLineEdit.EchoMode.Password)
+
+        def add_key_row(label, edit, private=False):
+            holder = QWidget()
+            row = QHBoxLayout(holder)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(5)
+            row.addWidget(edit, 1)
+            if private:
+                show_button = QPushButton("Show")
+                show_button.setCheckable(True)
+                show_button.toggled.connect(
+                    lambda checked, field=edit, button=show_button:
+                    (field.setEchoMode(QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password),
+                     button.setText("Hide" if checked else "Show"))
+                )
+                row.addWidget(show_button)
+            copy_button = QPushButton("Copy")
+            copy_button.setFixedWidth(62)
+            copy_button.clicked.connect(
+                lambda _=False, field=edit: QApplication.clipboard().setText(field.text())
+            )
+            row.addWidget(copy_button)
+            single_form.addRow(label, holder)
+
+        add_key_row("Public key", public_edit)
+        add_key_row("Private key", private_edit, private=True)
+        single_layout.addLayout(single_form)
+
+        key_status = QLabel("Generate a key pair or enter a private key.")
+        key_status.setWordWrap(True)
+        single_layout.addWidget(key_status)
+        single_layout.addStretch(1)
+
+        single_actions = QHBoxLayout()
+        single_generate = QPushButton("Gen NewKey")
+        single_save = QPushButton("SaveCurrentPair")
+        single_cancel = QPushButton("Cancel")
+        single_actions.addWidget(single_generate)
+        single_actions.addStretch(1)
+        single_actions.addWidget(single_save)
+        single_actions.addWidget(single_cancel)
+        single_layout.addLayout(single_actions)
+        stack.addWidget(single_page)
+
+        multiple_page = QWidget()
+        multiple_layout = QVBoxLayout(multiple_page)
+        multiple_form = QFormLayout()
+        multiple_output = QLineEdit(str(Path.cwd() / "output" / "unity" / "batch"))
+        multiple_browse = QPushButton("Browse")
+        multiple_output_row = QWidget()
+        multiple_output_layout = QHBoxLayout(multiple_output_row)
+        multiple_output_layout.setContentsMargins(0, 0, 0, 0)
+        multiple_output_layout.addWidget(multiple_output, 1)
+        multiple_output_layout.addWidget(multiple_browse)
+        multiple_form.addRow("Output folder", multiple_output_row)
+        multiple_count = QLineEdit("10")
+        multiple_form.addRow("How many keys", multiple_count)
+        multiple_layout.addLayout(multiple_form)
+        multiple_info = QLabel("Each key pair will be saved in its own numbered folder.")
+        multiple_info.setWordWrap(True)
+        multiple_layout.addWidget(multiple_info)
+        multiple_layout.addStretch(1)
+        multiple_actions = QHBoxLayout()
+        multiple_generate = QPushButton("Gen MultipleKey")
+        multiple_cancel = QPushButton("Cancel")
+        multiple_actions.addStretch(1)
+        multiple_actions.addWidget(multiple_generate)
+        multiple_actions.addWidget(multiple_cancel)
+        multiple_layout.addLayout(multiple_actions)
+        stack.addWidget(multiple_page)
+
+        def choose_folder(edit):
+            initial = edit.text().strip() or str(Path.cwd())
+            selected = QFileDialog.getExistingDirectory(dlg, "Select output folder", initial)
+            if selected:
+                edit.setText(selected)
+
+        single_browse.clicked.connect(lambda: choose_folder(single_output))
+        multiple_browse.clicked.connect(lambda: choose_folder(multiple_output))
+        mode.currentIndexChanged.connect(stack.setCurrentIndex)
+
+        def sync_public_from_private(*_):
+            private_value = private_edit.text().strip()
+            if not private_value:
+                public_edit.clear()
+                key_status.setText("Enter a private key or generate a new pair.")
+                return
+            try:
+                public_edit.setText(public_from_private(private_value))
+                key_status.setText("Private key is valid; the matching public key is shown.")
+            except Exception:
+                public_edit.clear()
+                key_status.setText("Private key is not valid. Enter a valid WireGuard private key.")
+
+        private_edit.textChanged.connect(sync_public_from_private)
+
+        def generate_single():
+            try:
+                private_value, public_value = generate_keypair()
+                private_edit.setText(private_value)
+                public_edit.setText(public_value)
+                key_status.setText("New WireGuard key pair generated.")
+            except Exception as exc:
+                QMessageBox.critical(dlg, "Key Generator", str(exc))
+
+        def save_single():
+            try:
+                private_value = private_edit.text().strip()
+                if not private_value:
+                    raise ValueError("Generate or enter a private key first.")
+                matching_public = public_from_private(private_value)
+                public_value = public_edit.text().strip()
+                if public_value and public_value != matching_public:
+                    raise ValueError("The public key does not match the private key.")
+                public_edit.setText(matching_public)
+                output_dir = Path(single_output.text().strip()).expanduser()
+                if not str(single_output.text()).strip():
+                    raise ValueError("Choose an output folder.")
+                output_dir.mkdir(parents=True, exist_ok=True)
+                write_secret(output_dir / "client_private.key", private_value)
+                write_secret(output_dir / "client_public.key", matching_public)
+                QMessageBox.information(dlg, "Key Generator",
+                                        f"Current key pair saved to:\n{output_dir}")
+            except Exception as exc:
+                QMessageBox.warning(dlg, "Save key pair", str(exc))
+
+        def generate_multiple():
+            try:
+                count = int(multiple_count.text().strip())
+                if count < 1:
+                    raise ValueError("How many keys must be at least 1.")
+                if count > 100000:
+                    raise ValueError("A maximum of 100,000 key pairs can be generated in one operation.")
+                output_root_text = multiple_output.text().strip()
+                if not output_root_text:
+                    raise ValueError("Choose an output folder.")
+                output_root = Path(output_root_text).expanduser()
+                batch_dir = output_root / f"{int(time.time())}_{count}"
+                if batch_dir.exists():
+                    raise FileExistsError(f"Output folder already exists: {batch_dir}")
+                batch_dir.mkdir(parents=True, exist_ok=False)
+                progress = QProgressDialog("Generating WireGuard key pairs...", "", 0, count, dlg)
+                progress.setWindowTitle("Key Generator")
+                progress.setCancelButton(None)
+                progress.setMinimumDuration(0)
+                progress.setValue(0)
+                try:
+                    for index in range(1, count + 1):
+                        private_value, public_value = generate_keypair()
+                        pair_dir = batch_dir / f"{index:02d}"
+                        pair_dir.mkdir(parents=True, exist_ok=False)
+                        write_secret(pair_dir / "client_private.key", private_value)
+                        write_secret(pair_dir / "client_public.key", public_value)
+                        if index % 25 == 0 or index == count:
+                            progress.setLabelText(f"Generating key pairs... {index:,} / {count:,}")
+                            progress.setValue(index)
+                            QApplication.processEvents()
+                finally:
+                    progress.close()
+                QMessageBox.information(
+                    dlg, "Key Generator",
+                    f"Generated {count:,} key pair(s).\n\nOutput folder:\n{batch_dir}"
+                )
+            except Exception as exc:
+                QMessageBox.warning(dlg, "Generate multiple keys", str(exc))
+
+        single_generate.clicked.connect(generate_single)
+        single_save.clicked.connect(save_single)
+        single_cancel.clicked.connect(dlg.reject)
+        multiple_generate.clicked.connect(generate_multiple)
+        multiple_cancel.clicked.connect(dlg.reject)
+        dlg.exec()
 
     def refresh_all(self):
         self.refresh_backend()
