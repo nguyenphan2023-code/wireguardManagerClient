@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import ctypes
 import base64
 import ipaddress
 import json
@@ -26,7 +27,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import x25519
 
 from PySide6.QtCore import Qt, QSize, QTimer, QEvent
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QTextCursor, QImage, QPixmap
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QTextCursor, QImage, QPixmap, QIcon
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView,
@@ -36,7 +37,101 @@ from PySide6.QtWidgets import (
     QProgressDialog, QSlider, QVBoxLayout, QWidget
 )
 
-APP_VERSION = "v0.37"
+APP_VERSION = "v0.41"
+
+_WINDOWS_ICON_HANDLES = []
+
+def set_windows_app_identity():
+    """Give Windows a stable, application-specific taskbar identity."""
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "WireGuardManager.Desktop"
+            )
+        except Exception:
+            pass
+
+def set_windows_window_icons(window, icon_path):
+    """Apply both window and native window-class icons on Windows."""
+    global _WINDOWS_ICON_HANDLES
+    if sys.platform != "win32" or not icon_path:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = int(window.winId())
+        icon_file = str(Path(icon_path).resolve())
+
+        load_image = user32.LoadImageW
+        load_image.restype = ctypes.c_void_p
+        load_image.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint,
+                              ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+        load_from_file = 0x0010
+        image_icon = 1
+        large_size = (ctypes.windll.user32.GetSystemMetrics(11),
+                      ctypes.windll.user32.GetSystemMetrics(12))
+        small_size = (ctypes.windll.user32.GetSystemMetrics(49),
+                      ctypes.windll.user32.GetSystemMetrics(50))
+        large_icon = load_image(None, icon_file, image_icon,
+                                max(32, large_size[0]), max(32, large_size[1]), load_from_file)
+        small_icon = load_image(None, icon_file, image_icon,
+                                max(16, small_size[0]), max(16, small_size[1]), load_from_file)
+        if not large_icon and not small_icon:
+            return
+        if not large_icon:
+            large_icon = small_icon
+        if not small_icon:
+            small_icon = large_icon
+        _WINDOWS_ICON_HANDLES = [large_icon, small_icon]
+
+        # WM_SETICON controls the icons returned for the individual HWND.
+        send_message = user32.SendMessageW
+        send_message.restype = ctypes.c_ssize_t
+        send_message.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                 ctypes.c_size_t, ctypes.c_ssize_t]
+        wm_seticon = 0x0080
+        send_message(hwnd, wm_seticon, 0, int(small_icon))
+        send_message(hwnd, wm_seticon, 1, int(large_icon))
+
+        # Also replace the native window-class icons used by some Windows
+        # taskbar and shell paths. SetClassLongPtrW is pointer-sized on 64-bit.
+        set_class_long_ptr = getattr(user32, "SetClassLongPtrW", None)
+        if set_class_long_ptr is None:
+            set_class_long_ptr = user32.SetClassLongW
+        set_class_long_ptr.restype = ctypes.c_size_t
+        set_class_long_ptr.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
+        gclp_hicon = -14
+        gclp_hiconsm = -34
+        set_class_long_ptr(hwnd, gclp_hicon, int(large_icon))
+        set_class_long_ptr(hwnd, gclp_hiconsm, int(small_icon))
+
+        # Keep Qt's icon property aligned with the native handles.
+        window.setWindowIcon(QIcon(icon_file))
+    except Exception:
+        pass
+
+def app_resource_path(filename):
+    """Resolve bundled assets before external working-directory copies."""
+    candidates = []
+    bundle_dir = getattr(sys, "_MEIPASS", None)
+    if bundle_dir:
+        candidates.append(Path(bundle_dir) / filename)
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).resolve().parent / filename)
+    candidates.append(Path(__file__).resolve().parent / filename)
+    candidates.append(Path.cwd() / filename)
+
+    checked = set()
+    for candidate in candidates:
+        try:
+            key = str(candidate.resolve())
+        except OSError:
+            continue
+        if key in checked:
+            continue
+        checked.add(key)
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
 
 class Settings:
     def __init__(self, file, output, client, backend,
@@ -1024,6 +1119,9 @@ class MainWindow(QMainWindow):
         self.language = self.settings.language
         self._translations = self._build_translations()
         self.setWindowTitle("WireGuard Manager")
+        icon_path = app_resource_path("wireguard_manager.ico")
+        if icon_path:
+            self.setWindowIcon(QIcon(str(icon_path)))
         self.resize(1320, 850)
         self.build()
         QApplication.instance().installEventFilter(self)
@@ -1526,22 +1624,46 @@ class MainWindow(QMainWindow):
     def load_help_file(self):
         if not hasattr(self, "help_text"):
             return
+
         filename = "help_vi.md" if self.language == "vi" else "help_en.md"
-        help_path = Path.cwd() / filename
-        if help_path.exists():
+        candidates = []
+
+        # External help files can override the bundled copy.
+        candidates.append(Path.cwd() / filename)
+        if getattr(sys, "frozen", False):
+            executable_dir = Path(sys.executable).resolve().parent
+            candidates.append(executable_dir / filename)
+            bundle_dir = getattr(sys, "_MEIPASS", None)
+            if bundle_dir:
+                candidates.append(Path(bundle_dir) / filename)
+        else:
+            candidates.append(Path(__file__).resolve().parent / filename)
+
+        # Avoid checking the same path more than once.
+        checked = set()
+        for help_path in candidates:
+            key = str(help_path.resolve())
+            if key in checked:
+                continue
+            checked.add(key)
+            if not help_path.is_file():
+                continue
             try:
                 self.help_text.setMarkdown(help_path.read_text(encoding="utf-8"))
                 return
             except Exception as exc:
                 self.help_text.setPlainText(f"Unable to load {filename}: {exc}")
                 return
+
         fallback = (
             "# Trợ giúp\n\n"
-            "Đặt tệp `help_vi.md` trong thư mục chạy ứng dụng để cung cấp hướng dẫn tiếng Việt.\n\n"
+            "Không tìm thấy tệp `help_vi.md`. Hãy đặt tệp này trong thư mục chạy ứng dụng "
+            "hoặc đóng gói tệp cùng ứng dụng.\n\n"
             "Các hồ sơ được lưu trong thư mục cấu hình; hãy sao lưu trước khi thay đổi hoặc xóa dữ liệu."
             if self.language == "vi" else
             "# Help\n\n"
-            "Place `help_en.md` in the application's working directory to provide English help content.\n\n"
+            "The file `help_en.md` was not found. Place it in the application's working directory "
+            "or bundle it with the application.\n\n"
             "Profiles are stored in the configured data folders. Back up your data before making destructive changes."
         )
         self.help_text.setMarkdown(fallback)
@@ -2658,7 +2780,7 @@ class MainWindow(QMainWindow):
         ip_port_layout.addWidget(QLabel("Port"))
         self.work_port.setMaximumWidth(110)
         ip_port_layout.addWidget(self.work_port, 1)
-        form.addRow("IP / Host", ip_port)
+        form.addRow("IP", ip_port)
 
         self.work_user = QLineEdit()
         self.work_password = QLineEdit(); self.work_password.setEchoMode(QLineEdit.EchoMode.Password)
@@ -2680,7 +2802,7 @@ class MainWindow(QMainWindow):
             "The Password field remains available for sudo commands."
         )
         user_password_layout.addWidget(self.priority_key)
-        form.addRow("User / Password", user_password)
+        form.addRow("User", user_password)
 
         self.work_key = QLineEdit()
         self.work_key.setPlaceholderText("Optional SSH private-key file")
@@ -4541,12 +4663,29 @@ class MainWindow(QMainWindow):
         event.accept()
 
 def main():
+    set_windows_app_identity()
     app = QApplication(sys.argv)
     app.setApplicationName("WireGuard Manager")
+    app.setApplicationDisplayName("WireGuard Manager")
+    icon_path = app_resource_path("wireguard_manager.ico")
+    if icon_path:
+        app_icon = QIcon(str(icon_path))
+        if not app_icon.isNull():
+            app.setWindowIcon(app_icon)
     app.setStyle("Fusion")
+    if icon_path:
+        app.setWindowIcon(QIcon(str(icon_path)))
     settings = Settings.load(Path.cwd() / "store" / "setting.json")
     window = MainWindow(settings)
+    if icon_path:
+        window.setWindowIcon(QIcon(str(icon_path)))
     window.show()
+    if icon_path:
+        # Reapply after Qt has created and shown the native HWND. Some Qt/Windows
+        # window creation paths update the class icon during initial show().
+        set_windows_window_icons(window, icon_path)
+        QTimer.singleShot(0, lambda: set_windows_window_icons(window, icon_path))
+        QTimer.singleShot(300, lambda: set_windows_window_icons(window, icon_path))
     return app.exec()
 
 
