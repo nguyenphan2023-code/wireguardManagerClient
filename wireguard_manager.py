@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
     QProgressDialog, QSlider, QVBoxLayout, QWidget
 )
 
-APP_VERSION = "v0.41"
+APP_VERSION = "v0.43"
 
 _WINDOWS_ICON_HANDLES = []
 
@@ -1080,7 +1080,7 @@ class ClientConfigQrDialog(QDialog):
         ))
         layout.addWidget(self.qr_label, 1)
 
-        warning = QLabel("This QR code contains the client configuration, including its private key. Keep it secret.")
+        warning = QLabel("This QR code contains the client configuration, including its private key. Keep it secret. If it fails to connect, check the server public key first in the generated config.")
         warning.setWordWrap(True)
         layout.addWidget(warning)
 
@@ -1381,6 +1381,7 @@ class MainWindow(QMainWindow):
             "Append": "Nối khóa", "Cancel": "Hủy", "Close": "Đóng",
             "Save": "Lưu", "Apply": "Áp dụng", "Copy": "Sao chép",
             "This QR code contains the client configuration, including its private key. Keep it secret.": "Mã QR này chứa cấu hình máy khách, bao gồm khóa riêng. Hãy giữ bí mật.",
+            "This QR code contains the client configuration, including its private key. Keep it secret. If it fails to connect, check the server public key first in the generated config.": "Mã QR này chứa cấu hình máy khách, bao gồm cả khóa riêng. Hãy giữ bí mật. Nếu không thể kết nối, trước tiên hãy kiểm tra khóa công khai của máy chủ trong tệp cấu hình đã tạo.",
             "Show": "Hiện", "Hide": "Ẩn", "Check": "Kiểm tra",
             "Gen NewKey": "Tạo khóa mới", "Delete": "Xóa",
             "View Info": "Xem thông tin", "Open base folder": "Mở thư mục gốc",
@@ -1392,7 +1393,8 @@ class MainWindow(QMainWindow):
             "SSH Terminal": "Terminal SSH", "Refresh Peer": "Làm mới Peer",
             "Exported Peer": "Peer đã xuất", "Add Peer": "Thêm Peer",
             "Remove Peer": "Xóa Peer", "SaveRunningConfig": "Lưu cấu hình đang chạy",
-            "sshAuthen": "Xác thực SSH", "Disconnected": "Đã ngắt kết nối",
+            "sshAuthen": "Xác thực SSH", "copyPKeyInterface": "Sao chép Interface + PrivateKey",
+            "AllowPartialKey": "Cho phép thiếu một khóa", "Disconnected": "Đã ngắt kết nối",
             "Client profile": "Hồ sơ máy khách", "Name": "Tên",
             "Description": "Mô tả", "Server Address": "Địa chỉ máy chủ",
             "AddressClient": "Địa chỉ máy khách", "AllowedIps_OnClient": "AllowedIPs trên máy khách",
@@ -2550,7 +2552,8 @@ class MainWindow(QMainWindow):
     def backend_checks(self, include_key_mode=True):
         checks = [("using_pubkey_ssh", "Use SSH public-key authentication", False),
                   ("using_original_private_key", "Use original private key", True),
-                  ("save_config", "SaveConfig", True), ("use_sudo", "Use sudo", True)]
+                  ("save_config", "SaveConfig", True), ("use_sudo", "Use sudo", True),
+                  ("allow_partial_key", "AllowPartialKey", False)]
         if include_key_mode:
             checks.extend([("using_existing_key", "Use existing WireGuard keypair", False),
                            ("create_new_key", "Create new WireGuard keypair", True)])
@@ -2578,6 +2581,19 @@ class MainWindow(QMainWindow):
 
         pub_edit = dlg.edits["server_public_key"]
         priv_edit = dlg.edits["server_private_key"]
+
+        def sync_server_public_key(private_text):
+            private_text = private_text.strip()
+            if not private_text:
+                return
+            try:
+                pub_edit.setText(public_from_private(private_text))
+            except Exception:
+                # Allow users to finish pasting/editing a key without showing
+                # a transient validation error for an incomplete value.
+                return
+
+        priv_edit.textChanged.connect(sync_server_public_key)
 
         if editing:
             generate_button = QPushButton("Gen NewKey")
@@ -2637,10 +2653,16 @@ class MainWindow(QMainWindow):
             if not 1 <= x["listen_port"] <= 65535: raise ValueError("Invalid WireGuard listen port.")
             if x["using_existing_key"] == x["create_new_key"]: raise ValueError("Choose exactly one key mode.")
             if x["using_existing_key"]:
-                if bool(x.get("server_private_key")) != bool(x.get("server_public_key")):
-                    raise ValueError("Enter both the server public key and private key, or leave both empty.")
-                if x.get("server_private_key") and public_from_private(x["server_private_key"]) != x["server_public_key"]:
-                    raise ValueError("The server public key does not match the private key.")
+                has_public = bool(x.get("server_public_key"))
+                has_private = bool(x.get("server_private_key"))
+                if not x.get("allow_partial_key", False) and has_public != has_private:
+                    raise ValueError("AllowPartialKey is disabled. Enter both server keys, or leave both empty.")
+                if has_private:
+                    derived_public = public_from_private(x["server_private_key"])
+                    if has_public and derived_public != x["server_public_key"].strip():
+                        raise ValueError("The server public key does not match the private key.")
+                    # Keep the public-key field synchronized with the private key.
+                    x["server_public_key"] = derived_public
             if x.get("using_pubkey_ssh"):
                 key_path = Path(x.get("pubkey_ssh_input", "")).expanduser()
                 if not key_path.is_file(): raise ValueError("Select a valid SSH private-key file, or disable SSH public-key authentication.")
@@ -2688,12 +2710,24 @@ class MainWindow(QMainWindow):
             data["id"], data["number"] = str(uuid.uuid4()), self.bs().next_number()
         folder = self.backend_folder(data)
         data["base_folder"] = str(folder)
-        if data["create_new_key"] and not data.get("server_private_key"):
+        if data.get("create_new_key") and not data.get("server_private_key") and not data.get("server_public_key"):
             private, public = generate_keypair()
             data["server_private_key"], data["server_public_key"] = private, public
-        if data.get("server_private_key") and data.get("server_public_key"):
-            write_secret(folder / "server_private.key", data["server_private_key"])
-            write_secret(folder / "server_public.key", data["server_public_key"])
+        private_key = str(data.get("server_private_key", "")).strip()
+        public_key = str(data.get("server_public_key", "")).strip()
+        if private_key:
+            derived_public = public_from_private(private_key)
+            if public_key and public_key != derived_public:
+                raise ValueError("The server public key does not match the private key.")
+            public_key = derived_public
+            data["server_public_key"] = public_key
+            write_secret(folder / "server_private.key", private_key)
+        else:
+            (folder / "server_private.key").unlink(missing_ok=True)
+        if public_key:
+            write_secret(folder / "server_public.key", public_key)
+        else:
+            (folder / "server_public.key").unlink(missing_ok=True)
         self.bs().save(data); self.refresh_backend()
 
     def new_backend(self):
@@ -2849,6 +2883,12 @@ class MainWindow(QMainWindow):
         ssh_auth_button.setEnabled(False)
         self.connection_required_buttons.append(ssh_auth_button)
         interface_row.addWidget(ssh_auth_button)
+        copy_interface_button = QPushButton("copyPKeyInterface")
+        copy_interface_button.setToolTip("Copy the current WireGuard interface [Interface] section, including its PrivateKey")
+        copy_interface_button.clicked.connect(self.copy_private_key_interface)
+        copy_interface_button.setEnabled(False)
+        self.connection_required_buttons.append(copy_interface_button)
+        interface_row.addWidget(copy_interface_button)
         interface_row.addStretch(1)
         self.logs_toggle = QPushButton("Hide Logs")
         self.logs_toggle.setCheckable(True)
@@ -3138,6 +3178,43 @@ class MainWindow(QMainWindow):
             self.bs().save(b); self.current_backend = b
             QMessageBox.information(self, "Server config", f"Generated locally and uploaded to:\n{remote}")
         except Exception as e: QMessageBox.critical(self, "Server config", str(e))
+
+    def copy_private_key_interface(self):
+        """Copy the selected remote WireGuard interface's [Interface] block."""
+        if not self.ssh.connected or not self.current_backend:
+            QMessageBox.warning(self, "copyPKeyInterface", "Connect to a backend first.")
+            return
+        iface = self.interface_edit.text().strip()
+        if not iface or not re.fullmatch(r"[A-Za-z0-9_.-]+", iface):
+            QMessageBox.warning(self, "copyPKeyInterface", "Enter a valid WireGuard interface name.")
+            return
+        folder = str(self.current_backend.get("wireguard_input_folder", "/etc/wireguard")).rstrip("/")
+        remote_path = folder + "/" + iface + ".conf"
+        try:
+            out, err, code = self.remote_run("cat -- " + shlex.quote(remote_path))
+            if code:
+                raise RuntimeError((err or out).strip() or f"Unable to read {remote_path} (exit {code}).")
+
+            lines = out.splitlines()
+            start = next((i for i, line in enumerate(lines) if line.strip().lower() == "[interface]"), None)
+            if start is None:
+                raise RuntimeError(f"No [Interface] section was found in {remote_path}.")
+            block = []
+            for line in lines[start:]:
+                if line.strip().startswith("[") and line.strip().endswith("]") and block:
+                    break
+                block.append(line)
+            content = "\n".join(block).strip()
+            if not content:
+                raise RuntimeError(f"The [Interface] section in {remote_path} is empty.")
+            if not any(re.match(r"^\s*PrivateKey\s*=", line, re.IGNORECASE) for line in block):
+                raise RuntimeError(f"No PrivateKey entry was found in the [Interface] section of {remote_path}.")
+
+            QApplication.clipboard().setText(content + "\n")
+            self.remote_output.append(f"Copied [Interface] section from {remote_path} to clipboard. The clipboard contains the interface private key.")
+            QMessageBox.information(self, "copyPKeyInterface", f"The [Interface] section from {iface}.conf was copied to the clipboard. Keep the private key secret.")
+        except Exception as exc:
+            QMessageBox.critical(self, "copyPKeyInterface", str(exc))
 
     def save_running_config(self):
         if not self.ssh.connected or not self.current_backend:
